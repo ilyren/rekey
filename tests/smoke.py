@@ -15,7 +15,7 @@ user32.SetProcessDPIAware()
 
 
 def play(commands, script=None, timeout=20, options=()):
-    args = [sys.argv[1], "--play", *options]
+    args = [sys.argv[1], "--play", *map(str, options)]
     if script is not None:
         path = Path(tempfile.mkdtemp()) / "test.rekey"
         path.write_text(script, encoding="utf-8")
@@ -108,6 +108,11 @@ finally:
     window.wait()
 check(play("move 70 70\n"), 0, (70, 70))
 check(play("", options=["--stop-key", "q"]), 1, error="--stop-key needs a function key")
+utf16 = Path(tempfile.mkdtemp()) / "utf16.rekey"
+utf16.write_text("wait 1", encoding="utf-16")
+check(play("", options=[utf16]), 1, error="it isn't UTF-8 text")
+# build.rs writes the icon resource by hand. This counts the icons in the exe.
+assert ctypes.windll.shell32.ExtractIconExW(str(Path(sys.argv[1]).resolve()), -1, None, None, 0) == 1
 check(play("jump\n"), 1, error="Input line 1: can't understand 'jump'")
 check(play("", "wait 1 +"), 1, error="Line 1: expected a value")
 print("ok")

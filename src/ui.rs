@@ -8,10 +8,11 @@ use crate::script::{self, EXT, Key};
 use crate::triggers::{Reaction, Triggers};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
-use std::io::{Error, Write};
+use std::io::{Error, ErrorKind, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::thread::{self, JoinHandle};
@@ -20,6 +21,7 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Diagnostics::Debug::Beep;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_NOPREFIX, SS_NOTIFY, SS_RIGHT};
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::*;
@@ -44,8 +46,13 @@ const FPS: i32 = 19;
 const TEXT: i32 = 20;
 const EXACT: i32 = 21;
 const RELATIVE: i32 = 22;
-const LINE: i32 = 23;
-const STATUS: i32 = 24;
+const TEXT_LABEL: i32 = 23;
+const LINE: i32 = 24;
+const STATUS: i32 = 25;
+
+/// Smallest width of the window, at 96 DPI and normal text size.
+const MIN_WIDTH: i32 = 640;
+const DEFAULT_FPS: u64 = 30;
 
 const WM_PLAY_DONE: u32 = WM_APP;
 const DOCS_URL: PCWSTR = w!("https://github.com/ilyren/rekey/blob/main/DOCS.md");
@@ -114,13 +121,15 @@ pub fn run() -> i32 {
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: GetModuleHandleW(null()),
+            // From app.ico, see build.rs.
+            hIcon: LoadIconW(GetModuleHandleW(null()), 1 as PCWSTR),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: (COLOR_BTNFACE + 1) as usize as HBRUSH,
             lpszClassName: w!("rekey"),
             ..std::mem::zeroed()
         };
         RegisterClassW(&class);
-        let dpi = GetDpiForSystem() as i32;
+        let dpi = GetDpiForSystem() as i32 * text_percent() / 100;
         let hwnd = CreateWindowExW(
             0,
             class.lpszClassName,
@@ -128,7 +137,7 @@ pub fn run() -> i32 {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            640 * dpi / 96,
+            MIN_WIDTH * dpi / 96,
             460 * dpi / 96,
             null_mut(),
             null_mut(),
@@ -247,8 +256,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             }
             WM_GETMINMAXINFO => {
                 let info = &mut *(lparam as *mut MINMAXINFO);
-                let dpi = GetDpiForWindow(hwnd) as i32;
-                info.ptMinTrackSize = POINT { x: 640 * dpi / 96, y: 260 * dpi / 96 };
+                let dpi = scaled_dpi(hwnd);
+                info.ptMinTrackSize = POINT { x: MIN_WIDTH * dpi / 96, y: 260 * dpi / 96 };
             }
             // Disabled means a message box or file dialog is open.
             WM_HOTKEY if IsWindowEnabled(hwnd) != 0 => command(hwnd, wparam as i32),
@@ -376,9 +385,11 @@ fn toggle_record(hwnd: HWND) {
         return;
     }
 
-    let Ok(fps) = get_text(control(hwnd, FPS)).parse() else {
-        return error(hwnd, "Mouse moves per second must be a number.");
-    };
+    // Only a blank field fails. An error box would get in the way of a game.
+    let fps = get_text(control(hwnd, FPS)).parse().unwrap_or_else(|_| {
+        set_text(control(hwnd, FPS), &DEFAULT_FPS.to_string());
+        DEFAULT_FPS
+    });
     let hooks = match hook_input(true) {
         Ok(hooks) => hooks,
         Err(e) => return error(hwnd, &e),
@@ -631,6 +642,9 @@ fn load(hwnd: HWND, path: PathBuf) {
             set_path(hwnd, Some(path));
             show_state(hwnd, &idle_status());
         }
+        Err(e) if e.kind() == ErrorKind::InvalidData => {
+            error(hwnd, &format!("Can't open {}: it isn't UTF-8 text. Save it as UTF-8 and try again.", path.display()))
+        }
         Err(e) => error(hwnd, &format!("Can't open {}: {e}", path.display())),
     }
 }
@@ -644,7 +658,7 @@ fn save(hwnd: HWND, ask_where: bool) -> bool {
     match std::fs::write(&path, get_text(control(hwnd, TEXT))) {
         Ok(()) => {
             unsafe { SendMessageW(control(hwnd, TEXT), EM_SETMODIFY, 0, 0) };
-            set_text(control(hwnd, STATUS), &format!("Saved {}", path.display()));
+            set_text(control(hwnd, STATUS), &format!("Saved {}", path.file_name().unwrap_or_default().display()));
             set_path(hwnd, Some(path));
             true
         }
@@ -850,7 +864,7 @@ fn create_controls(hwnd: HWND) {
     let edit = WS_TABSTOP | ES_AUTOHSCROLL as u32;
     let editor = edit | WS_VSCROLL | WS_HSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32;
     let label = SS_CENTERIMAGE | SS_NOPREFIX;
-    let controls: [(i32, PCWSTR, PCWSTR, u32); 15] = [
+    let controls: [(i32, PCWSTR, PCWSTR, u32); 16] = [
         (RECORD, w!("BUTTON"), w!(""), WS_TABSTOP),
         (PLAY, w!("BUTTON"), w!(""), WS_TABSTOP),
         (OPEN, w!("BUTTON"), w!("&Open"), WS_TABSTOP),
@@ -859,10 +873,12 @@ fn create_controls(hwnd: HWND) {
         (HELP, w!("BUTTON"), w!("&Help"), WS_TABSTOP),
         (SOUNDS, w!("BUTTON"), w!("So&unds"), WS_TABSTOP | BS_AUTOCHECKBOX as u32),
         (OPTIONS_LABEL, w!("STATIC"), w!("Recording:"), label),
-        (FPS_LABEL, w!("STATIC"), w!("Mouse moves/sec"), label | SS_NOTIFY),
-        (FPS, w!("EDIT"), w!("30"), edit | ES_NUMBER as u32),
+        (FPS_LABEL, w!("STATIC"), w!("&Mouse moves/sec"), SS_CENTERIMAGE | SS_NOTIFY),
+        (FPS, w!("EDIT"), w!(""), edit | ES_NUMBER as u32),
         (EXACT, w!("BUTTON"), w!("E&xact timing"), WS_TABSTOP | BS_AUTOCHECKBOX as u32),
         (RELATIVE, w!("BUTTON"), w!("&Relative mouse (games)"), WS_TABSTOP | BS_AUTOCHECKBOX as u32),
+        // Has no size. Screen readers name the editor after the label before it.
+        (TEXT_LABEL, w!("STATIC"), w!("Script"), label),
         (TEXT, w!("EDIT"), w!(""), editor),
         (STATUS, w!("STATIC"), w!(""), label),
         (LINE, w!("STATIC"), w!(""), label | SS_RIGHT),
@@ -879,6 +895,7 @@ fn create_controls(hwnd: HWND) {
         SendMessageW(control(hwnd, FPS), EM_SETLIMITTEXT, 4, 0);
         SendMessageW(control(hwnd, SOUNDS), BM_SETCHECK, BST_CHECKED as WPARAM, 0);
     }
+    set_text(control(hwnd, FPS), &DEFAULT_FPS.to_string());
     add_tooltips(hwnd);
     show_state(hwnd, &idle_status());
 }
@@ -915,7 +932,7 @@ fn add_tooltips(hwnd: HWND) {
             null(),
         );
         // A width also turns on line breaks.
-        SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, 0, (320 * GetDpiForWindow(hwnd) as i32 / 96) as LPARAM);
+        SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, 0, (320 * scaled_dpi(hwnd) / 96) as LPARAM);
         SendMessageW(tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP as WPARAM, 15_000);
         for (id, text) in tips {
             let mut text = wide(text);
@@ -932,9 +949,35 @@ fn add_tooltips(hwnd: HWND) {
     }
 }
 
+/// The "Text size" setting of Windows, from 100 to 225. Changes apply at the next start.
+fn text_percent() -> i32 {
+    static PERCENT: OnceLock<i32> = OnceLock::new();
+    *PERCENT.get_or_init(|| unsafe {
+        let (mut percent, mut size) = (100u32, size_of::<u32>() as u32);
+        // The value is missing until the setting is changed, and percent then keeps its default.
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Accessibility"),
+            w!("TextScaleFactor"),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut percent).cast(),
+            &mut size,
+        );
+        // The window still has to fit the screen.
+        let fits = GetSystemMetrics(SM_CXSCREEN) * 96 / GetDpiForSystem() as i32 * 100 / MIN_WIDTH;
+        (percent.clamp(100, 225) as i32).min(fits).max(100)
+    })
+}
+
+/// Everything in the window grows with the text, so it still fits its control.
+fn scaled_dpi(hwnd: HWND) -> i32 {
+    unsafe { GetDpiForWindow(hwnd) as i32 * text_percent() / 100 }
+}
+
 fn layout(hwnd: HWND) {
     unsafe {
-        let dpi = GetDpiForWindow(hwnd) as i32;
+        let dpi = scaled_dpi(hwnd);
         let mut client: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut client);
         let (w, h) = (client.right * 96 / dpi, client.bottom * 96 / dpi);
@@ -963,7 +1006,7 @@ fn layout(hwnd: HWND) {
 
 fn set_fonts(hwnd: HWND) {
     unsafe {
-        let dpi = GetDpiForWindow(hwnd) as i32;
+        let dpi = scaled_dpi(hwnd);
         let font = |px: i32, face: PCWSTR| {
             CreateFontW(
                 -px * dpi / 96,
