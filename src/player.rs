@@ -108,7 +108,7 @@ pub struct Player<'a> {
     due: Instant,
     held: Vec<Key>,
     vars: Vars,
-    /// The parameters of each running function. Hotkeys add an empty one, so they only see `vars`.
+    /// The parameters and loop variables of each running function or hotkey.
     frames: Vec<Vars>,
     /// The stop key ended a function in the middle of a command.
     aborted: bool,
@@ -257,7 +257,7 @@ impl<'a> Player<'a> {
         Ok(())
     }
 
-    /// Parameters belong to their function. All other variables are shared.
+    /// Parameters and loop variables belong to their function. All other variables are shared.
     fn set(&mut self, name: &str, value: Value) {
         match self.frames.last_mut().and_then(|frame| frame.get_mut(name)) {
             Some(param) => *param = value,
@@ -316,7 +316,8 @@ impl<'a> Player<'a> {
                 Cmd::For(name, range, body) => {
                     let (mut i, last) = range.range(self)?;
                     while i <= last && !self.stopped() && exit.is_none() {
-                        self.set(name, Value::Num(i));
+                        // Local to a function or hotkey, which may run inside a loop with the same variable.
+                        self.frames.last_mut().unwrap_or(&mut self.vars).insert(name.clone(), Value::Num(i));
                         exit = self.pass(body)?;
                         i += 1.0;
                     }
@@ -670,6 +671,14 @@ mod tests {
     }
 
     #[test]
+    fn loop_variables_stay_in_their_function_or_hotkey() {
+        let text = "for i in 1..3\nf()\nmove i 0\nend\nfunction f()\nfor i in 1..5\nend\nend";
+        assert_eq!(play(text), ["Move(1, 0)", "Move(2, 0)", "Move(3, 0)"]);
+        let text = "on x\nfor i in 1..5\nend\nend\nfor i in 1..2\nwait 1\nmove i 0\nend";
+        assert_eq!(play_with(text, vec![Event::Hotkey(0)]).unwrap(), ["Move(1, 0)", "Move(2, 0)"]);
+    }
+
+    #[test]
     fn bad_calls_are_explained() {
         for (text, error) in [
             ("f()", "Line 1: unknown function 'f'"),
@@ -755,6 +764,7 @@ mod tests {
                 "if held(a)\nend",
                 "Input line 1: 'held' only works in the script itself. Input can call a function that uses it",
             ),
+            ("f()", "Line 1: (of the input) unknown function 'f'"),
             ("repeat 2", "Input: Line 1: this block has no 'end'"),
             ("wait y", "Line 1: (of the input) unknown variable 'y'"),
         ] {

@@ -92,7 +92,7 @@ end
 
 - Functions can be defined anywhere in the script, also below the lines that use them, but not inside other blocks.
 - `return` leaves the function early and gives back a value. Without it, the result is 0.
-- Parameters belong to the function. All other variables are shared with the whole script.
+- Parameters and `for` variables belong to the function. Hotkeys have their own `for` variables too. All other variables are shared with the whole script.
 
 ### Hotkeys and remaps
 
