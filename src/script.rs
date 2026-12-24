@@ -90,6 +90,7 @@ pub fn parse_key(name: &str) -> Result<Key, String> {
 pub type Block = Vec<(usize, Cmd)>;
 
 pub struct Hotkey {
+    line: usize,
     /// The keys to hold, then the one that sets it off.
     pub keys: Vec<Key>,
     pub body: Block,
@@ -324,7 +325,7 @@ impl Parser {
         let body = replace(&mut self.cmds, open.before);
         let cmd = match open.kind {
             Kind::On(keys) => {
-                self.hotkeys.push(Hotkey { keys, body });
+                self.hotkeys.push(Hotkey { line: open.line, keys, body });
                 return Ok(());
             }
             Kind::Function(name, params) => {
@@ -405,6 +406,14 @@ pub fn parse(text: &str) -> Result<Script, String> {
     for (line, name, given) in calls {
         script.function(&name, given).map_err(|e| format!("Line {line}: {e}"))?;
     }
+    for Hotkey { line, keys, .. } in &script.hotkeys {
+        let remapped = |key: &Key| script.remaps.iter().any(|(from, _)| from == key);
+        // Another key can stand in for a remapped modifier, but only a real press of the last key counts.
+        let replaced = |key: &Key| Some(key) != keys.last() && script.remaps.iter().any(|(_, to)| to == key);
+        if let Some(&key) = keys.iter().find(|key| remapped(key) && !replaced(key)) {
+            return Err(format!("Line {line}: this hotkey never runs, because '{}' is remapped", key_name(key)));
+        }
+    }
     Ok(script)
 }
 
@@ -417,6 +426,11 @@ mod tests {
         for key in 1..0x200 {
             assert_eq!(parse_key(&key_name(key)), Ok(key));
         }
+    }
+
+    #[test]
+    fn a_hotkey_can_use_swapped_modifiers() {
+        assert!(parse("remap capslock ctrl\nremap ctrl capslock\non ctrl+x\nend").is_ok());
     }
 
     #[test]
@@ -434,6 +448,8 @@ mod tests {
             ("remap a b\nremap a c", "Line 2: 'a' is already remapped"),
             ("on x\nswich(2, 5)\nend", "Line 2: unknown function 'swich'"),
             ("if 0\nx = 1 + f(f())\nend\nfunction f(a)\nend", "Line 2: 'f' takes 1 value(s), but got 0"),
+            ("remap a b\non a\nend", "Line 2: this hotkey never runs, because 'a' is remapped"),
+            ("on ctrl+a\nend\nremap ctrl b", "Line 1: this hotkey never runs, because 'ctrl' is remapped"),
             ("return 1", "Line 1: 'return' only works inside a function"),
             ("function f(1)\nend", "Line 1: 'function' looks like this: function add(a, b)"),
             ("function wait(a)\nend", "Line 1: 'function' looks like this: function add(a, b)"),
