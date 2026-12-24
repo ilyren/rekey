@@ -42,7 +42,7 @@ check(play("", script), 0, (70, 140))
 check(play("", "x = 60\nif held(mouse4) or held(a)\nx = 0\nend\nmove x 60"), 0, (60, 60))
 
 
-def type_into_text_box(text):
+def run_in_text_box(command):
     """Returns the text that arrived and the virtual-key codes that typed it."""
     window = tkinter.Tk()
     window.geometry("300x100+200+200")
@@ -53,7 +53,7 @@ def type_into_text_box(text):
     box.bind("<KeyPress>", lambda event: codes.append(event.keycode))
     window.update()
     x, y = box.winfo_rootx() + 50, box.winfo_rooty() + 20
-    commands = f"move {x} {y}\npress mouseleft\nwait 500\ntype {text}\nwait 500\n"
+    commands = f"move {x} {y}\npress mouseleft\nwait 500\n{command}\nwait 500\n"
     thread = threading.Thread(target=lambda: results.append(play(commands)))
     thread.start()
 
@@ -72,10 +72,15 @@ def type_into_text_box(text):
 
 
 # The snowman has no key, so it has to arrive as a plain character.
-typed, codes = type_into_text_box("aB 2255!\u2603")
+typed, codes = run_in_text_box("type aB 2255!\u2603")
 assert typed == "aB 2255!\u2603", (typed, codes)
 # Real keys: A, Shift, B, space, 2, 2, 5, 5, Shift, 1. A plain "a" would be 97, and need no Shift for "B".
 assert codes[:10] == [65, 16, 66, 32, 50, 50, 53, 53, 16, 49], codes
+
+# With `type`, this would take longer than the timeout.
+text = "aB 2255!\u2603#" * 100
+typed, _ = run_in_text_box("paste " + text)
+assert typed == text, typed
 
 # Hotkeys keep a script running, so this also checks that the hooks install. Only F10 would end it.
 try:

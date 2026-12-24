@@ -24,6 +24,8 @@ pub enum Cmd {
     /// Wheel notches sideways. Positive is right.
     HScroll(Expr),
     Type(Expr),
+    /// The same as plain characters, all at once.
+    Paste(Expr),
     /// Milliseconds.
     Wait(Expr),
     /// `None` repeats until stopped.
@@ -44,7 +46,7 @@ pub enum Cmd {
 /// Command names, which can't be variables.
 const COMMANDS: &[&str] = &[
     "move", "moveby", "down", "up", "press", "type", "scroll", "hscroll", "wait", "repeat", "while", "for", "if",
-    "else", "end", "on", "remap", "break", "function", "return",
+    "else", "end", "on", "remap", "break", "function", "return", "paste",
 ];
 
 #[rustfmt::skip]
@@ -239,6 +241,7 @@ impl Parser {
                 self.push(Cmd::Return(self.expr(if code.is_empty() { "0" } else { code })?))
             }
             ("type", _) => self.push(Cmd::Type(self.watch(Expr::parse_template(rest)?))),
+            ("paste", _) => self.push(Cmd::Paste(self.watch(Expr::parse_template(rest)?))),
             ("scroll", _) => self.push(Cmd::Scroll(self.expr(code)?)),
             ("hscroll", _) => self.push(Cmd::HScroll(self.expr(code)?)),
             ("wait", _) => self.push(Cmd::Wait(self.expr(code)?)),

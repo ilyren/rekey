@@ -35,13 +35,14 @@ To open `.rekey` files with a double click, use Windows' "Open with" and pick `r
 
 ## Commands
 
-One per line. `#` starts a comment, except after `type`.
+One per line. `#` starts a comment, except after `type` and `paste`.
 
 | Command | What it does |
 |---|---|
 | `press ctrl+c` | Press and release a key, a mouse button or a combination |
 | `down shift` / `up shift` | Hold or release a key or mouse button |
 | `type Hello {name}!` | Type the rest of the line, about 30 ms per character. `{ }` fills in a value, `{{` types a `{` |
+| `paste Hello {name}!` | Enter the rest of the line at once. For text, not for games |
 | `move 500 300` | Move the mouse to a screen position in pixels |
 | `moveby 10 -5` | Move the mouse relative to where it is |
 | `move 500 300 250` | Glide there in 250 ms. Works for `moveby` too |
@@ -69,6 +70,8 @@ One per line. `#` starts a comment, except after `type`.
 - `move` and `moveby` take several values, so math with spaces needs parentheses there: `move (x + 10) y`.
 
 `type` presses real keys, so it works in games: `type 25` presses 2, then 5. Characters without a simple key on your keyboard layout, and text typed while the script holds a modifier, are sent as plain characters, which many games ignore.
+
+Hotkeys have to wait until a `type` line is done, so use `paste` for longer text. It sends everything as plain characters and leaves the clipboard alone.
 
 ### Functions
 

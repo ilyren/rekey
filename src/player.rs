@@ -298,6 +298,10 @@ impl<'a> Player<'a> {
                     let text = text.eval(self)?.to_string();
                     self.type_text(&text)?;
                 }
+                Cmd::Paste(text) => {
+                    let mut text = text.eval(self)?.to_string();
+                    self.send_characters(&mut text)?;
+                }
                 Cmd::Wait(ms) => {
                     let ms = self.ms(ms)?;
                     self.wait(ms)?;
@@ -609,6 +613,7 @@ mod tests {
                 "Key(160, false)",
             ]
         );
+        assert_eq!(play("paste 2a #{1 + 1}!"), ["Type(\"2a #2!\")"]);
         assert_eq!(play("down shift\ntype 2"), ["Key(160, true)", "Type(\"2\")", "Key(160, false)"]);
     }
 
