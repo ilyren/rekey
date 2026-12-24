@@ -57,9 +57,12 @@ def run_in_text_box(command):
     thread = threading.Thread(target=lambda: results.append(play(commands)))
     thread.start()
 
-    def poll():
-        if thread.is_alive():
-            window.after(50, poll)
+    # The box handles long text more slowly than rekey sends it, so wait until nothing new has arrived for a second.
+    def poll(before="", quiet=0):
+        now = box.get()
+        quiet = 0 if thread.is_alive() or now != before else quiet + 1
+        if quiet < 20:
+            window.after(50, poll, now, quiet)
         else:
             window.quit()
 
