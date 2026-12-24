@@ -1,7 +1,7 @@
 //! Runs a parsed script. Knows nothing about Windows, so it can be tested anywhere.
 
 use crate::expr::{Context, Expr, Value, Vars};
-use crate::script::{Block, Cmd, Key, Parser, Script, is_modifier};
+use crate::script::{Block, Cmd, Key, Parser, Script, is_modifier, parse_combo};
 use std::collections::{HashSet, VecDeque};
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,15 +17,16 @@ pub enum Action<'a> {
     /// Wheel delta, 120 per notch.
     Scroll(i32),
     HScroll(i32),
+    /// Text as real key presses, as far as the keyboard has them.
     Type(&'a str),
+    /// Text as plain characters.
+    Paste(&'a str),
 }
 
 /// What the player needs from the computer it runs on.
 pub trait System {
     fn send(&mut self, action: Action) -> Result<(), String>;
     fn cursor(&self) -> (i32, i32);
-    /// The key that types this character, and whether it needs Shift.
-    fn key_for(&self, c: char) -> Option<(Key, bool)>;
     /// Whether the user holds this key. Keys that scripts press don't count.
     fn is_held(&self, key: Key) -> bool;
 }
@@ -72,8 +73,6 @@ enum Exit {
 
 /// How long `press` holds a key. Games that poll input miss zero-length presses.
 const PRESS_MS: f64 = 20.0;
-/// Pause between typed characters, so games see a double letter as two presses.
-const TYPE_GAP_MS: f64 = 10.0;
 /// How often waits look for events and for the stop key.
 const POLL: Duration = Duration::from_millis(10);
 /// An unassigned key. Pressed before Alt or Win goes up, it keeps menus from opening.
@@ -286,6 +285,10 @@ impl<'a> Player<'a> {
                 Cmd::Down(key) => self.key(*key, true)?,
                 Cmd::Up(key) => self.key(*key, false)?,
                 Cmd::Press(keys) => self.press(keys)?,
+                Cmd::PressNamed(names) => {
+                    let names = names.eval(self)?.to_string();
+                    self.press(&parse_combo(&names)?)?;
+                }
                 Cmd::Scroll(notches) => {
                     let delta = self.num(notches)? * 120.0;
                     self.system.send(Action::Scroll(delta.round() as i32))?;
@@ -296,11 +299,13 @@ impl<'a> Player<'a> {
                 }
                 Cmd::Type(text) => {
                     let text = text.eval(self)?.to_string();
-                    self.type_text(&text)?;
+                    // Real keys would turn into shortcuts, and pressing Shift would release a held one.
+                    let modifier_held = self.held.iter().any(|&key| is_modifier(key));
+                    self.system.send(if modifier_held { Action::Paste(&text) } else { Action::Type(&text) })?;
                 }
                 Cmd::Paste(text) => {
-                    let mut text = text.eval(self)?.to_string();
-                    self.send_characters(&mut text)?;
+                    let text = text.eval(self)?.to_string();
+                    self.system.send(Action::Paste(&text))?;
                 }
                 Cmd::Wait(ms) => {
                     let ms = self.ms(ms)?;
@@ -417,35 +422,6 @@ impl<'a> Player<'a> {
         keys.iter().rev().try_for_each(|&key| self.key(key, false))
     }
 
-    /// Presses real keys, because most games ignore plain characters. Those are only for what has no key.
-    fn type_text(&mut self, text: &str) -> Result<(), String> {
-        const SHIFT: Key = 0xA0;
-        // Real keys would turn into shortcuts, and pressing Shift would release a held one.
-        let modifier_held = self.held.iter().any(|&key| is_modifier(key));
-        let mut no_key = String::new();
-        for c in text.chars() {
-            if self.stopped() {
-                return Ok(());
-            }
-            let Some((key, shift)) = self.system.key_for(c).filter(|_| !modifier_held) else {
-                no_key.push(c);
-                continue;
-            };
-            self.send_characters(&mut no_key)?;
-            let keys = [SHIFT, key];
-            self.press(if shift { &keys } else { &keys[1..] })?;
-            self.sleep(TYPE_GAP_MS, false)?;
-        }
-        self.send_characters(&mut no_key)
-    }
-
-    fn send_characters(&mut self, text: &mut String) -> Result<(), String> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        self.system.send(Action::Type(&std::mem::take(text)))
-    }
-
     fn key(&mut self, key: Key, down: bool) -> Result<(), String> {
         self.system.send(Action::Key(key, down))?;
         self.held.retain(|&k| k != key);
@@ -521,7 +497,7 @@ mod tests {
     use crate::script::parse;
     use std::sync::mpsc::channel;
 
-    /// Calls a function for every action. Has keys for digits and "!" only.
+    /// Calls a function for every action.
     struct Fake<F>(F);
 
     impl<F: FnMut(Action)> System for Fake<F> {
@@ -532,14 +508,6 @@ mod tests {
 
         fn cursor(&self) -> (i32, i32) {
             (100, 0)
-        }
-
-        fn key_for(&self, c: char) -> Option<(Key, bool)> {
-            match c {
-                '0'..='9' => Some((c as Key, false)),
-                '!' => Some((0x31, true)),
-                _ => None,
-            }
         }
 
         fn is_held(&self, key: Key) -> bool {
@@ -600,21 +568,17 @@ mod tests {
     }
 
     #[test]
-    fn type_presses_real_keys_where_it_can() {
-        assert_eq!(
-            play("type 2a b!"),
-            [
-                "Key(50, true)",
-                "Key(50, false)",
-                "Type(\"a b\")",
-                "Key(160, true)",
-                "Key(49, true)",
-                "Key(49, false)",
-                "Key(160, false)",
-            ]
-        );
-        assert_eq!(play("paste 2a #{1 + 1}!"), ["Type(\"2a #2!\")"]);
-        assert_eq!(play("down shift\ntype 2"), ["Key(160, true)", "Type(\"2\")", "Key(160, false)"]);
+    fn type_uses_real_keys_unless_they_would_become_shortcuts() {
+        assert_eq!(play("type 2a"), ["Type(\"2a\")"]);
+        assert_eq!(play("paste 2a #{1 + 1}!"), ["Paste(\"2a #2!\")"]);
+        assert_eq!(play("down shift\ntype 2"), ["Key(160, true)", "Paste(\"2\")", "Key(160, false)"]);
+    }
+
+    #[test]
+    fn press_takes_values() {
+        assert_eq!(play("x = 2\npress {x}"), ["Key(50, true)", "Key(50, false)"]);
+        assert_eq!(play("k = \"c\"\npress ctrl+{k}")[1], "Key(67, true)");
+        assert_eq!(try_play("x = 0.5\npress {x}"), Err("Line 2: unknown key '0.5'".into()));
     }
 
     #[test]

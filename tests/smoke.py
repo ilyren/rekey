@@ -77,10 +77,11 @@ assert typed == "aB 2255!\u2603", (typed, codes)
 # Real keys: A, Shift, B, space, 2, 2, 5, 5, Shift, 1. A plain "a" would be 97, and need no Shift for "B".
 assert codes[:10] == [65, 16, 66, 32, 50, 50, 53, 53, 16, 49], codes
 
-# With `type`, this would take longer than the timeout.
+# Long text arrives complete and in order, although it is all sent at once.
 text = "aB 2255!\u2603#" * 100
-typed, _ = run_in_text_box("paste " + text)
-assert typed == text, typed
+for command in ("type", "paste"):
+    typed, _ = run_in_text_box(f"{command} {text}")
+    assert typed == text, (command, typed)
 
 # Hotkeys keep a script running, so this also checks that the hooks install. Only F10 would end it.
 try:

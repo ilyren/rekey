@@ -30,8 +30,8 @@ To open `.rekey` files with a double click, use Windows' "Open with" and pick `r
 ### Recording options
 
 - **Mouse moves/sec** limits how many mouse moves are kept. The position of every click is always kept.
-- **Exact timing** writes every single event with its timing. Without it, recordings are cleaned up: typing becomes `type`, taps become `press`, steady mouse paths become one `move`, and input that repeats at a similar pace becomes a `repeat` with average waits. Text typed without long pauses plays back faster than you typed it. Turn exact timing on when every millisecond counts, and for drawing.
-- **Relative mouse (games)** records how far the mouse moves instead of where it is. Use it for games that lock the cursor. It also keeps the pace: keys and buttons held longer than 50 ms, or overlapping others, are written as `down`, `wait` and `up`. Only shorter taps become `type` or `press`. On the desktop, Windows' pointer acceleration makes relative moves inexact.
+- **Exact timing** writes every single event with its timing. Without it, recordings are cleaned up: typing becomes `type`, taps become `press`, steady mouse paths become one `move`, and input that repeats at a similar pace becomes a `repeat` with average waits. Text typed without long pauses is entered all at once. Turn exact timing on when every millisecond counts, and for drawing.
+- **Relative mouse (games)** records how far the mouse moves instead of where it is. Use it for games that lock the cursor. It also keeps the pace: keys and buttons held longer than 50 ms, or overlapping others, are written as `down`, `wait` and `up`. Only shorter taps become `press`. On the desktop, Windows' pointer acceleration makes relative moves inexact.
 
 ## Commands
 
@@ -39,10 +39,10 @@ One per line. `#` starts a comment, except after `type` and `paste`.
 
 | Command | What it does |
 |---|---|
-| `press ctrl+c` | Press and release a key, a mouse button or a combination |
+| `press ctrl+c` | Press a key, a mouse button or a combination for 20 ms. `press {slot}` presses the key named by a value |
 | `down shift` / `up shift` | Hold or release a key or mouse button |
-| `type Hello {name}!` | Type the rest of the line, about 30 ms per character. `{ }` fills in a value, `{{` types a `{` |
-| `paste Hello {name}!` | Enter the rest of the line at once. For text, not for games |
+| `type Hello {name}!` | Type the rest of the line at once, as real key presses. `{ }` fills in a value, `{{` types a `{` |
+| `paste Hello {name}!` | The same as plain characters instead of key presses |
 | `move 500 300` | Move the mouse to a screen position in pixels |
 | `moveby 10 -5` | Move the mouse relative to where it is |
 | `move 500 300 250` | Glide there in 250 ms. Works for `moveby` too |
@@ -69,17 +69,17 @@ One per line. `#` starts a comment, except after `type` and `paste`.
 - `held(shift)` checks whether you are holding a key or mouse button. Keys that the script itself presses do not count.
 - `move` and `moveby` take several values, so math with spaces needs parentheses there: `move (x + 10) y`.
 
-`type` presses real keys, so it works in games: `type 25` presses 2, then 5. Characters without a simple key on your keyboard layout, and text typed while the script holds a modifier, are sent as plain characters, which many games ignore.
+`type` is instant. Games that check the keyboard once per frame can miss it, so use `press` there: it holds the key long enough. Characters without a simple key on your keyboard layout, and text typed while the script holds a modifier, are sent as plain characters, which many games ignore.
 
-Hotkeys have to wait until a `type` line is done, so use `paste` for longer text. It sends everything as plain characters and leaves the clipboard alone.
+`paste` leaves the clipboard alone. Use it if a program reacts to the keys that `type` presses.
 
 ### Functions
 
 ```
 function switch(first, second)
-  type {first}
+  press {first}
   wait 50
-  type {second}
+  press {second}
   wait 50
 end
 

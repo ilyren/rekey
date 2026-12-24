@@ -19,6 +19,8 @@ pub enum Cmd {
     Down(Key),
     Up(Key),
     Press(Vec<Key>),
+    /// Key names that contain values.
+    PressNamed(Expr),
     /// Wheel notches. Positive is up.
     Scroll(Expr),
     /// Wheel notches sideways. Positive is right.
@@ -199,6 +201,7 @@ impl Parser {
             ("move" | "moveby", _) => Err(format!("{name} needs x and y. Put math in parentheses: {name} (x + 10) y")),
             ("down", [key]) => self.push(Cmd::Down(parse_key(key)?)),
             ("up", [key]) => self.push(Cmd::Up(parse_key(key)?)),
+            ("press", _) if code.contains('{') => self.push(Cmd::PressNamed(self.watch(Expr::parse_template(code)?))),
             ("press", [combo]) => self.push(Cmd::Press(parse_combo(combo)?)),
             ("on" | "remap" | "function", _) if !self.outer.is_empty() => {
                 Err(format!("'{name}' can't be inside another block. Is an 'end' missing?"))
@@ -371,7 +374,7 @@ fn parse_function(s: &str) -> Option<(String, Vec<String>)> {
     valid.then(|| (name.trim_end().into(), params.into_iter().map(String::from).collect()))
 }
 
-fn parse_combo(s: &str) -> Result<Vec<Key>, String> {
+pub fn parse_combo(s: &str) -> Result<Vec<Key>, String> {
     s.split('+').map(parse_key).collect()
 }
 

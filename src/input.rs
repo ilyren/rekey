@@ -27,32 +27,33 @@ impl System for Windows {
     fn is_held(&self, key: Key) -> bool {
         HELD[usize::from(key)].load(Ordering::Relaxed)
     }
+}
 
-    fn key_for(&self, c: char) -> Option<(Key, bool)> {
-        let wanted = u16::try_from(u32::from(c)).ok()?;
-        let found = unsafe { VkKeyScanExW(wanted, layout()) };
-        let (vk, modifiers) = (found as u16 & 0xFF, found >> 8);
-        // Only plain and shifted keys. -1 means the layout has no such key.
-        if found == -1 || modifiers & !1 != 0 {
-            return None;
-        }
-        // Make sure it types that character: Caps Lock turns Shift around, and dead keys type nothing yet.
-        let shift = modifiers == 1;
-        let types = |&shift: &bool| {
-            let (len, text) = translate(vk, unsafe { MapVirtualKeyW(vk.into(), MAPVK_VK_TO_VSC) }, shift, false);
-            len == 1 && text[0] == wanted
-        };
-        [shift, !shift].into_iter().find(types).map(|shift| (vk, shift))
+/// The key that types this character, and whether it needs Shift.
+fn key_for(c: char, layout: HKL) -> Option<(Key, bool)> {
+    let wanted = u16::try_from(u32::from(c)).ok()?;
+    let found = unsafe { VkKeyScanExW(wanted, layout) };
+    let (vk, modifiers) = (found as u16 & 0xFF, found >> 8);
+    // Only plain and shifted keys. -1 means the layout has no such key.
+    if found == -1 || modifiers & !1 != 0 {
+        return None;
     }
+    // Make sure it types that character: Caps Lock turns Shift around, and dead keys type nothing yet.
+    let shift = modifiers == 1;
+    let types = |&shift: &bool| {
+        let (len, text) = translate(vk, unsafe { MapVirtualKeyW(vk.into(), MAPVK_VK_TO_VSC) }, shift, false, layout);
+        len == 1 && text[0] == wanted
+    };
+    [shift, !shift].into_iter().find(types).map(|shift| (vk, shift))
 }
 
 /// The keyboard layout of the focused window.
-fn layout() -> HKL {
+pub fn layout() -> HKL {
     unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), null_mut())) }
 }
 
-/// What a key types in the focused window: the number of UTF-16 units, negative for a dead key, and the text.
-pub fn translate(vk: u16, scan: u32, shift: bool, altgr: bool) -> (i32, [u16; 8]) {
+/// What a key types in this layout: the number of UTF-16 units, negative for a dead key, and the text.
+pub fn translate(vk: u16, scan: u32, shift: bool, altgr: bool, layout: HKL) -> (i32, [u16; 8]) {
     const DONT_CHANGE_KEYBOARD_STATE: u32 = 4;
     let mut state = [0u8; 256];
     for (vk, down) in [(VK_SHIFT, shift), (VK_CONTROL, altgr), (VK_MENU, altgr)] {
@@ -62,7 +63,7 @@ pub fn translate(vk: u16, scan: u32, shift: bool, altgr: bool) -> (i32, [u16; 8]
     let len = unsafe {
         state[VK_CAPITAL as usize] = GetKeyState(VK_CAPITAL.into()) as u8 & 1;
         let (state, size) = (state.as_ptr(), text.len() as i32);
-        ToUnicodeEx(vk.into(), scan, state, text.as_mut_ptr(), size, DONT_CHANGE_KEYBOARD_STATE, layout())
+        ToUnicodeEx(vk.into(), scan, state, text.as_mut_ptr(), size, DONT_CHANGE_KEYBOARD_STATE, layout)
     };
     (len, text)
 }
@@ -74,14 +75,31 @@ pub fn send(action: Action) -> Result<(), String> {
         Action::MoveBy(dx, dy) => send_inputs(&[mouse(dx, dy, 0, MOUSEEVENTF_MOVE)]),
         Action::Scroll(delta) => send_inputs(&[mouse(0, 0, delta as u32, MOUSEEVENTF_WHEEL)]),
         Action::HScroll(delta) => send_inputs(&[mouse(0, 0, delta as u32, MOUSEEVENTF_HWHEEL)]),
+        // All in one call: the fastest way, and other input can't get in between.
         Action::Type(text) => {
-            let inputs: Vec<INPUT> = text
-                .encode_utf16()
-                .flat_map(|c| [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP].map(|f| keyboard(0, c, f)))
-                .collect();
-            if inputs.is_empty() { Ok(()) } else { send_inputs(&inputs) }
+            let layout = layout();
+            let mut inputs = Vec::new();
+            for c in text.chars() {
+                match key_for(c, layout) {
+                    Some((key, true)) => inputs.extend(
+                        [(VK_LSHIFT, true), (key, true), (key, false), (VK_LSHIFT, false)]
+                            .map(|(k, d)| key_input(k, d)),
+                    ),
+                    Some((key, false)) => inputs.extend([true, false].map(|down| key_input(key, down))),
+                    None => inputs.extend(plain(c)),
+                }
+            }
+            send_inputs(&inputs)
         }
+        Action::Paste(text) => send_inputs(&text.chars().flat_map(plain).collect::<Vec<_>>()),
     }
+}
+
+/// A character without a key. Most games ignore these.
+fn plain(c: char) -> Vec<INPUT> {
+    let units = c.encode_utf16(&mut [0; 2]).to_vec();
+    let events = |c| [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP].map(|f| keyboard(0, c, f));
+    units.into_iter().flat_map(events).collect()
 }
 
 fn key_input(key: Key, down: bool) -> INPUT {

@@ -9,7 +9,7 @@ const TAP_MS: u64 = 300;
 const COMBO_MS: u64 = 1000;
 /// A longer pause than this starts a new `type` line.
 const TYPING_PAUSE_MS: u64 = 500;
-/// Replaces the longest tap and the typing pause in relative recordings: games care how long keys are held.
+/// Replaces the longest tap in relative recordings: games care how long keys are held.
 const GAME_TAP_MS: u64 = 50;
 /// Wheel turns closer together than this become one.
 const SCROLL_PAUSE_MS: u64 = 150;
@@ -19,8 +19,6 @@ const MOVE_PAUSE_MS: u64 = 100;
 const PATH_TOLERANCE: f64 = 8.0;
 /// `press` takes this long to play.
 const PRESS_MS: u64 = 20;
-/// `type` takes this long per character.
-const CHARACTER_MS: u64 = 30;
 /// Most script lines with input that one repeat looks for.
 const MAX_REPEAT_LINES: usize = 50;
 
@@ -268,11 +266,10 @@ impl Recorder {
 
     /// The text typed from event `i` on. `held` keys are down since before, and not part of it.
     fn typing(&self, i: usize, used: &mut [bool], held: &HashSet<Key>) -> Option<Step> {
-        // `type` does not press real keys while the script holds a modifier.
-        if self.relative && held.iter().any(|&key| is_modifier(key)) {
+        // `type` does not hold keys at all, which many games miss.
+        if self.relative {
             return None;
         }
-        let pause = if self.relative { GAME_TAP_MS } else { TYPING_PAUSE_MS };
         let mut text = String::new();
         let mut taken = Vec::new();
         // Shift and AltGr are part of the characters: key, down, up.
@@ -283,7 +280,7 @@ impl Recorder {
                 continue;
             }
             let (t, event) = self.events[j];
-            if t - last > pause {
+            if t - last > TYPING_PAUSE_MS {
                 break;
             }
             match event {
@@ -293,7 +290,7 @@ impl Recorder {
                     taken.extend([j, up]);
                     (end, last_char) = (t, j);
                 }
-                Down(key @ (0xA0 | 0x1A1 | 0xA2 | 0x1A5), _) if !self.relative => modifiers.push((key, j, None)),
+                Down(key @ (0xA0 | 0x1A1 | 0xA2 | 0x1A5), _) => modifiers.push((key, j, None)),
                 Up(key) => {
                     let open = modifiers.iter_mut().find(|m| m.0 == key && m.2.is_none());
                     let Some(open) = open else { break };
@@ -315,8 +312,7 @@ impl Recorder {
             }
         }
         taken.iter().for_each(|&j| used[j] = true);
-        let length = text.chars().count() as u64;
-        Some(Step { start, end: end.max(start + length * CHARACTER_MS), text: type_line(&text) })
+        Some(Step { start, end, text: type_line(&text) })
     }
 
     /// The keys of a tap or shortcut starting at `i`, for `press`.
@@ -518,7 +514,7 @@ mod tests {
         for i in 0..20 {
             let c = if i % 2 == 0 { '2' } else { '5' };
             r.key(t, c as Key, true, Some(c));
-            // In games, only short taps become `type`.
+            // In games, only short taps become `press`.
             r.key(t + if relative { 40 } else { 60 }, c as Key, false, None);
             t += pace + [0, 20, 40][i % 3];
         }
@@ -529,10 +525,8 @@ mod tests {
     fn switching_slots_ten_times_is_one_short_repeat() {
         assert_eq!(switch_slots(false, 200), "repeat 10\n  type 25\nend\n");
         // A game needs time to switch, so there the pace stays.
-        let text = switch_slots(true, 300);
-        let lines: Vec<&str> = text.lines().map(|l| l.trim_start().split(' ').next().unwrap()).collect();
-        assert_eq!(lines, ["repeat", "type", "wait", "type", "wait", "end"], "{text}");
-        assert!(text.starts_with("repeat 10\n  type 2\n  wait 2"), "{text}");
+        let expected = "repeat 10\n  press 2\n  wait 300\n  press 5\n  wait 300\nend\n";
+        assert_eq!(switch_slots(true, 300), expected);
     }
 
     #[test]
@@ -578,7 +572,7 @@ mod tests {
             r.key(t, 0x41, true, Some(c));
             r.key(t + 50, 0x41, false, None);
         }
-        assert_eq!(r.finish(false), "type #\nwait 970\npress a\nwait 980\ntype {{\n");
+        assert_eq!(r.finish(false), "type #\nwait 1000\npress a\nwait 980\ntype {{\n");
     }
 
     #[test]

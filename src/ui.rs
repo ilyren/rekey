@@ -441,7 +441,7 @@ fn typed_char(r: &Recorder, info: &KBDLLHOOKSTRUCT) -> Option<char> {
         return None;
     }
     let shift = held(VK_LSHIFT) || held(VK_RSHIFT);
-    let (len, text) = input::translate(info.vkCode as u16, info.scanCode, shift, altgr);
+    let (len, text) = input::translate(info.vkCode as u16, info.scanCode, shift, altgr, input::layout());
     if len == 0 {
         return None;
     }
