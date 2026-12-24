@@ -21,6 +21,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Input::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::{core::PCWSTR, w};
 
@@ -33,7 +34,8 @@ const FPS_LABEL: i32 = 14;
 const FPS: i32 = 15;
 const TEXT: i32 = 16;
 const EXACT: i32 = 17;
-const STATUS: i32 = 18;
+const RELATIVE: i32 = 18;
+const STATUS: i32 = 19;
 
 const WM_PLAY_DONE: u32 = WM_APP;
 const IDLE: &str = "Ready. F9 records, F10 plays, from any window.";
@@ -137,6 +139,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             // Disabled means a message box or file dialog is open.
             WM_HOTKEY if IsWindowEnabled(hwnd) != 0 => command(hwnd, wparam as i32),
             WM_COMMAND if (wparam >> 16) as u32 == BN_CLICKED => command(hwnd, (wparam & 0xFFFF) as i32),
+            WM_INPUT => {
+                record_raw_move(lparam);
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
             WM_PLAY_DONE => {
                 let result = PLAYING.take().map(|thread| thread.join());
                 show_state(hwnd, IDLE);
@@ -186,6 +192,8 @@ fn toggle_record(hwnd: HWND) {
     }
     if let Some(recording) = RECORDING.take() {
         recording.hooks.iter().for_each(|&hook| _ = unsafe { UnhookWindowsHookEx(hook) });
+        // Fails harmlessly if relative recording was off.
+        watch_raw_mouse(hwnd, false);
         let text = recording.recorder.finish(is_checked(hwnd, EXACT));
         if text.is_empty() {
             show_state(hwnd, "Nothing was recorded.");
@@ -218,7 +226,13 @@ fn toggle_record(hwnd: HWND) {
             hooks.iter().filter(|h| !h.is_null()).for_each(|&h| _ = UnhookWindowsHookEx(h));
             return error(hwnd, &format!("Can't record input: {e}"));
         }
-        RECORDING.set(Some(Recording { start: Instant::now(), recorder: Recorder::new(fps), hooks }));
+        let relative = is_checked(hwnd, RELATIVE);
+        if relative && !watch_raw_mouse(hwnd, true) {
+            let e = Error::last_os_error();
+            hooks.iter().for_each(|&h| _ = UnhookWindowsHookEx(h));
+            return error(hwnd, &format!("Can't record relative mouse movement: {e}"));
+        }
+        RECORDING.set(Some(Recording { start: Instant::now(), recorder: Recorder::new(fps, relative), hooks }));
         show_state(hwnd, "Recording. Press F9 to stop.");
         ShowWindow(hwnd, SW_MINIMIZE);
     }
@@ -247,6 +261,35 @@ fn toggle_play(hwnd: HWND) {
         result
     })));
     show_state(hwnd, "Playing. Press F10 to stop.");
+}
+
+/// Starts or stops WM_INPUT messages with the movement the mouse itself reports.
+fn watch_raw_mouse(hwnd: HWND, on: bool) -> bool {
+    let device = RAWINPUTDEVICE {
+        usUsagePage: 1, // generic desktop
+        usUsage: 2,     // mouse
+        dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+        hwndTarget: if on { hwnd } else { null_mut() },
+    };
+    unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
+}
+
+fn record_raw_move(lparam: LPARAM) {
+    unsafe {
+        let mut input: RAWINPUT = std::mem::zeroed();
+        let mut size = size_of::<RAWINPUT>() as u32;
+        let header = size_of::<RAWINPUTHEADER>() as u32;
+        let read = GetRawInputData(lparam as HRAWINPUT, RID_INPUT, (&raw mut input).cast(), &mut size, header);
+        if read == u32::MAX || input.header.dwType != RIM_TYPEMOUSE {
+            return;
+        }
+        let mouse = input.data.mouse;
+        // Tablets and remote desktops report positions, not movement.
+        let moved = mouse.lLastX != 0 || mouse.lLastY != 0;
+        if moved && mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 {
+            with_recorder(|r, t| r.mouse_move_by(t, mouse.lLastX, mouse.lLastY));
+        }
+    }
 }
 
 fn with_recorder(f: impl FnOnce(&mut Recorder, u64)) {
@@ -416,9 +459,16 @@ fn show_state(hwnd: HWND, status: &str) {
     set_text(control(hwnd, PLAY), if playing { "Stop (F10)" } else { "Play (F10)" });
     set_text(control(hwnd, STATUS), status);
     let idle = !recording && !playing;
-    for (id, enabled) in
-        [(RECORD, !playing), (PLAY, !recording), (OPEN, idle), (SAVE, idle), (FPS, idle), (EXACT, idle), (TEXT, idle)]
-    {
+    for (id, enabled) in [
+        (RECORD, !playing),
+        (PLAY, !recording),
+        (OPEN, idle),
+        (SAVE, idle),
+        (FPS, idle),
+        (EXACT, idle),
+        (RELATIVE, idle),
+        (TEXT, idle),
+    ] {
         unsafe { EnableWindow(control(hwnd, id), enabled.into()) };
     }
 }
@@ -436,7 +486,7 @@ fn create_controls(hwnd: HWND) {
     let edit = WS_TABSTOP | ES_AUTOHSCROLL as u32;
     let editor = edit | WS_VSCROLL | WS_HSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32;
     let label = SS_CENTERIMAGE | SS_NOPREFIX;
-    let controls: [(i32, PCWSTR, PCWSTR, u32); 9] = [
+    let controls: [(i32, PCWSTR, PCWSTR, u32); 10] = [
         (RECORD, w!("BUTTON"), w!("Record (F9)"), WS_TABSTOP),
         (PLAY, w!("BUTTON"), w!("Play (F10)"), WS_TABSTOP),
         (OPEN, w!("BUTTON"), w!("&Open"), WS_TABSTOP),
@@ -444,6 +494,7 @@ fn create_controls(hwnd: HWND) {
         (FPS_LABEL, w!("STATIC"), w!("Mouse moves/sec"), label),
         (FPS, w!("EDIT"), w!("30"), edit | ES_NUMBER as u32),
         (EXACT, w!("BUTTON"), w!("E&xact timing"), WS_TABSTOP | BS_AUTOCHECKBOX as u32),
+        (RELATIVE, w!("BUTTON"), w!("&Relative mouse (games)"), WS_TABSTOP | BS_AUTOCHECKBOX as u32),
         (TEXT, w!("EDIT"), w!(""), editor),
         (STATUS, w!("STATIC"), w!(""), label),
     ];
@@ -475,6 +526,7 @@ fn layout(hwnd: HWND) {
             (FPS_LABEL, 12, 50, 100, 24),
             (FPS, 114, 50, 40, 24),
             (EXACT, 172, 50, 110, 24),
+            (RELATIVE, 290, 50, 190, 24),
             (TEXT, 12, 84, w - 24, h - 120),
             (STATUS, 12, h - 30, w - 24, 24),
         ] {

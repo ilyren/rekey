@@ -39,6 +39,10 @@ struct Step {
 /// Times are milliseconds since any fixed point.
 pub struct Recorder {
     move_interval: u64,
+    /// Record how far the mouse moves instead of where it is.
+    relative: bool,
+    /// Relative moves added up, so they thin out and glide like positions do.
+    travelled: (i32, i32),
     events: Vec<(u64, Event)>,
     held: HashSet<Key>,
     last_move: Option<(u64, i32, i32)>,
@@ -47,9 +51,11 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn new(moves_per_second: u64) -> Self {
+    pub fn new(moves_per_second: u64, relative: bool) -> Self {
         Recorder {
             move_interval: 1000 / moves_per_second.clamp(1, 1000),
+            relative,
+            travelled: (0, 0),
             events: Vec::new(),
             held: HashSet::new(),
             last_move: None,
@@ -62,6 +68,17 @@ impl Recorder {
     }
 
     pub fn mouse_move(&mut self, t: u64, x: i32, y: i32) {
+        if !self.relative {
+            self.add_move(t, x, y);
+        }
+    }
+
+    pub fn mouse_move_by(&mut self, t: u64, dx: i32, dy: i32) {
+        self.travelled = (self.travelled.0 + dx, self.travelled.1 + dy);
+        self.add_move(t, self.travelled.0, self.travelled.1);
+    }
+
+    fn add_move(&mut self, t: u64, x: i32, y: i32) {
         // The mouse rested at the pending position, so that position matters.
         if self.pending.is_some_and(|p| t - p.0 >= self.move_interval) {
             self.flush_move();
@@ -84,9 +101,9 @@ impl Recorder {
 
     pub fn key(&mut self, t: u64, key: Key, down: bool, typed: Option<char>) {
         let changed = if down { self.held.insert(key) } else { self.held.remove(&key) };
-        // Keep auto-repeat (held backspace needs it), except for modifiers where it is only noise.
+        // Keep auto-repeat (held backspace needs it), except for modifiers and games where it is only noise.
         // An "up" without a "down" is left over from before the recording started.
-        if !changed && (!down || is_modifier(key)) {
+        if !changed && (!down || is_modifier(key) || self.relative) {
             return;
         }
         self.flush_move();
@@ -95,7 +112,7 @@ impl Recorder {
 
     fn move_to(&mut self, t: u64, x: i32, y: i32) {
         self.flush_move();
-        if self.last_move.is_none_or(|l| (l.1, l.2) != (x, y)) {
+        if !self.relative && self.last_move.is_none_or(|l| (l.1, l.2) != (x, y)) {
             self.pending = Some((t, x, y));
             self.flush_move();
         }
@@ -131,7 +148,8 @@ impl Recorder {
     }
 
     fn exact_steps(&self) -> Vec<Step> {
-        let step = |&(t, event): &(u64, Event)| Step { start: t, end: t, text: line(event) };
+        let mut from = (0, 0);
+        let step = |&(t, event): &(u64, Event)| Step { start: t, end: t, text: self.line(event, &mut from) };
         self.events.iter().map(step).collect()
     }
 
@@ -140,6 +158,7 @@ impl Recorder {
         let mut used = vec![false; events.len()];
         let mut steps = Vec::new();
         let mut held = HashSet::new();
+        let mut from = (0, 0);
         for i in 0..events.len() {
             if !used[i]
                 && matches!(events[i].1, Down(..))
@@ -152,7 +171,10 @@ impl Recorder {
                 continue;
             }
             let (t, event) = events[i];
-            let mut step = Step { start: t, end: t, text: line(event) };
+            let mut step = Step { start: t, end: t, text: String::new() };
+            if !matches!(event, Move(..)) {
+                step.text = self.line(event, &mut from);
+            }
             match event {
                 Move(..) => {
                     let last = self.path_end(i);
@@ -162,7 +184,13 @@ impl Recorder {
                     {
                         used[i..=last].fill(true);
                         let end = events[last].0;
-                        step = Step { start: t0, end, text: format!("{} {}", line(events[last].1), end - t0) };
+                        step = Step {
+                            start: t0,
+                            end,
+                            text: format!("{} {}", self.line(events[last].1, &mut from), end - t0),
+                        };
+                    } else {
+                        step.text = self.line(event, &mut from);
                     }
                 }
                 Scroll(mut total, sideways) => {
@@ -180,7 +208,7 @@ impl Recorder {
                             _ => break,
                         }
                     }
-                    step.text = line(Scroll(total, sideways));
+                    step.text = self.line(Scroll(total, sideways), &mut from);
                 }
                 Down(key, _) if held.contains(&key) => {
                     let same = |j: &usize| matches!(events[*j].1, Down(k, _) if k == key);
@@ -206,6 +234,21 @@ impl Recorder {
             steps.push(step);
         }
         steps
+    }
+
+    /// `from` is where the previous move ended.
+    fn line(&self, event: Event, from: &mut (i32, i32)) -> String {
+        match event {
+            Move(x, y) => {
+                let (x0, y0) = std::mem::replace(from, (x, y));
+                if self.relative { format!("moveby {} {}", x - x0, y - y0) } else { format!("move {x} {y}") }
+            }
+            Down(key, _) => format!("down {}", key_name(key)),
+            Up(key) => format!("up {}", key_name(key)),
+            Scroll(delta, sideways) => {
+                format!("{} {}", if sideways { "hscroll" } else { "scroll" }, f64::from(delta) / 120.0)
+            }
+        }
     }
 
     /// Where the key pressed at `i` goes up, unless it is held long enough to matter.
@@ -333,17 +376,6 @@ fn is_modifier(key: Key) -> bool {
     matches!(key & 0xFF, 0xA0..=0xA5 | 0x5B | 0x5C)
 }
 
-fn line(event: Event) -> String {
-    match event {
-        Move(x, y) => format!("move {x} {y}"),
-        Down(key, _) => format!("down {}", key_name(key)),
-        Up(key) => format!("up {}", key_name(key)),
-        Scroll(delta, sideways) => {
-            format!("{} {}", if sideways { "hscroll" } else { "scroll" }, f64::from(delta) / 120.0)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,7 +400,7 @@ mod tests {
     }
 
     fn tidy(list: &str) -> String {
-        let mut r = Recorder::new(10);
+        let mut r = Recorder::new(10, false);
         keys(&mut r, 0, list);
         let text = r.finish(false);
         assert!(parse(&text).is_ok(), "{text}");
@@ -377,7 +409,7 @@ mod tests {
 
     #[test]
     fn typing_hello_five_times_is_short() {
-        let mut r = Recorder::new(10);
+        let mut r = Recorder::new(10, false);
         for i in 0..5 {
             // The last letter overlaps with Enter, as in real fast typing.
             keys(&mut r, i * 1000, "+h +e -h -e +l -l +l -l +o +enter -o -enter");
@@ -407,7 +439,7 @@ mod tests {
 
     #[test]
     fn held_keys_stay_held() {
-        let mut r = Recorder::new(10);
+        let mut r = Recorder::new(10, false);
         r.key(0, 0x57, true, Some('w'));
         for t in [500, 530, 560, 590] {
             r.key(t, 0x57, true, Some('w'));
@@ -418,7 +450,7 @@ mod tests {
 
     #[test]
     fn a_click_is_a_press_but_a_drag_is_not() {
-        let mut r = Recorder::new(10);
+        let mut r = Recorder::new(10, false);
         r.mouse_button(0, 5, 5, 1, true);
         r.mouse_button(80, 5, 5, 1, false);
         r.mouse_button(500, 5, 5, 1, true);
@@ -431,7 +463,7 @@ mod tests {
 
     #[test]
     fn a_steady_path_is_one_glide_and_a_corner_splits_it() {
-        let mut r = Recorder::new(100);
+        let mut r = Recorder::new(100, false);
         for i in 0..=20 {
             r.mouse_move(i * 10, i as i32 * 10, 0);
         }
@@ -445,8 +477,28 @@ mod tests {
     }
 
     #[test]
+    fn relative_moves_add_up_to_the_whole_distance() {
+        for exact in [true, false] {
+            let mut r = Recorder::new(50, true);
+            for i in 0..100 {
+                r.mouse_move(i * 3, 999, 999);
+                r.mouse_move_by(i * 3, 2, if i % 2 == 0 { 1 } else { -2 });
+            }
+            r.mouse_button(300, 999, 999, 1, true);
+            r.mouse_button(350, 999, 999, 1, false);
+            let text = r.finish(exact);
+            let sum = |n: usize| -> i32 {
+                let moves = text.lines().filter_map(|l| l.strip_prefix("moveby "));
+                moves.map(|l| l.split(' ').nth(n).unwrap().parse::<i32>().unwrap()).sum()
+            };
+            assert_eq!((sum(0), sum(1)), (200, -50), "{text}");
+            assert!(!text.contains("move 9"), "{text}");
+        }
+    }
+
+    #[test]
     fn scrolling_adds_up() {
-        let mut r = Recorder::new(10);
+        let mut r = Recorder::new(10, false);
         for t in [0, 50, 100] {
             r.scroll(t, 1, 1, -120, false);
         }
@@ -456,7 +508,7 @@ mod tests {
 
     #[test]
     fn exact_thins_moves_but_keeps_the_last_one_before_a_click() {
-        let mut r = Recorder::new(10);
+        let mut r = Recorder::new(10, false);
         r.mouse_move(0, 0, 0);
         r.mouse_move(10, 1, 1);
         r.mouse_move(20, 2, 2);
@@ -469,7 +521,7 @@ mod tests {
 
     #[test]
     fn keeps_the_position_where_the_mouse_rested() {
-        let mut r = Recorder::new(10);
+        let mut r = Recorder::new(10, false);
         r.mouse_move(0, 0, 0);
         r.mouse_move(50, 5, 5);
         r.mouse_move(1000, 9, 9);
@@ -478,7 +530,7 @@ mod tests {
 
     #[test]
     fn drops_stray_ups_and_modifier_repeat_only() {
-        let mut r = Recorder::new(10);
+        let mut r = Recorder::new(10, false);
         r.key(0, ENTER, false, None);
         r.key(0, SHIFT, true, None);
         r.key(0, SHIFT, true, None);
