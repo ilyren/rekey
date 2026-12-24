@@ -484,13 +484,16 @@ impl<'a> Player<'a> {
             self.due = now;
         }
         // Longer than 49 days is as good as forever, and can't overflow.
-        self.due += Duration::from_secs_f64(ms.min(u32::MAX.into()) / 1000.0);
+        let ms = Duration::from_secs_f64(ms.min(u32::MAX.into()) / 1000.0);
+        self.due += ms;
         let due = self.due;
+        // Games miss keys that are held too briefly, so only waits make up for lateness.
+        let end = if interruptible { due } else { now + ms };
         while !self.stopped() {
             if interruptible {
                 self.handle_events()?;
             }
-            let left = due.saturating_duration_since(Instant::now());
+            let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
             }
@@ -836,6 +839,24 @@ mod tests {
         let script = parse(text).unwrap();
         Player::new(&script, &no_events(), &AtomicBool::new(false), &mut system).play().unwrap();
         start.elapsed().as_millis()
+    }
+
+    #[test]
+    fn lag_does_not_shorten_holds_and_gaps() {
+        for lag in [0, 10, 25, 45] {
+            let mut times = Vec::new();
+            let mut system = Fake(|action: Action| match action {
+                Action::Key(..) => times.push(Instant::now()),
+                _ => sleep(Duration::from_millis(lag)),
+            });
+            let script = parse("move 1 1\npress a\nmove 1 1\ntype 22").unwrap();
+            Player::new(&script, &no_events(), &AtomicBool::new(false), &mut system).play().unwrap();
+            // press down and up, then down and up for both characters
+            for (from, to) in [(0, 1), (2, 3), (3, 4), (4, 5)] {
+                let ms = (times[to] - times[from]).as_secs_f64() * 1000.0;
+                assert!(ms >= 20.0, "lag {lag}, {from} to {to}: {ms}");
+            }
+        }
     }
 
     #[test]

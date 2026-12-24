@@ -176,7 +176,7 @@ wait 500
 wait 50..100
 ```
 
-Small delays don't add up: if something takes up to 50 ms longer, the next waits, holds and gaps are shorter. Hotkeys can run during a wait.
+Small delays don't add up: if something takes up to 50 ms longer, the next waits are shorter. The hold and gap of `press` and `type` never get shorter. Hotkeys can run during a wait.
 
 ## Values and variables
 
