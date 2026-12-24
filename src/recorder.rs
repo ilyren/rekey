@@ -9,8 +9,8 @@ const TAP_MS: u64 = 300;
 const COMBO_MS: u64 = 1000;
 /// A longer pause than this starts a new `type` line.
 const TYPING_PAUSE_MS: u64 = 500;
-/// The same for relative recordings: in games the rhythm of key presses matters.
-const GAME_TYPING_PAUSE_MS: u64 = 150;
+/// Replaces the longest tap and the typing pause in relative recordings: games care how long keys are held.
+const GAME_TAP_MS: u64 = 50;
 /// Wheel turns closer together than this become one.
 const SCROLL_PAUSE_MS: u64 = 150;
 /// Moves further apart than this are jumps, not part of one path.
@@ -252,11 +252,14 @@ impl Recorder {
     /// Where the key pressed at `i` goes up, unless it is held long enough to matter.
     fn tap(&self, i: usize) -> Option<usize> {
         let (start, Down(key, _)) = self.events[i] else { return None };
+        let longest = if self.relative { GAME_TAP_MS } else { TAP_MS };
         for (j, &(t, event)) in self.events.iter().enumerate().skip(i + 1) {
             match event {
-                _ if t - start > TAP_MS => return None,
+                _ if t - start > longest => return None,
                 Down(k, _) if k == key => return None,
                 Up(k) if k == key => return Some(j),
+                // In games, keys that overlap do something else than one after the other.
+                Down(..) | Up(_) | Scroll(..) if self.relative => return None,
                 _ => {}
             }
         }
@@ -265,7 +268,11 @@ impl Recorder {
 
     /// The text typed from event `i` on. `held` keys are down since before, and not part of it.
     fn typing(&self, i: usize, used: &mut [bool], held: &HashSet<Key>) -> Option<Step> {
-        let pause = if self.relative { GAME_TYPING_PAUSE_MS } else { TYPING_PAUSE_MS };
+        // `type` does not press real keys while the script holds a modifier.
+        if self.relative && held.iter().any(|&key| is_modifier(key)) {
+            return None;
+        }
+        let pause = if self.relative { GAME_TAP_MS } else { TYPING_PAUSE_MS };
         let mut text = String::new();
         let mut taken = Vec::new();
         // Shift and AltGr are part of the characters: key, down, up.
@@ -286,7 +293,7 @@ impl Recorder {
                     taken.extend([j, up]);
                     (end, last_char) = (t, j);
                 }
-                Down(key @ (0xA0 | 0x1A1 | 0xA2 | 0x1A5), _) => modifiers.push((key, j, None)),
+                Down(key @ (0xA0 | 0x1A1 | 0xA2 | 0x1A5), _) if !self.relative => modifiers.push((key, j, None)),
                 Up(key) => {
                     let open = modifiers.iter_mut().find(|m| m.0 == key && m.2.is_none());
                     let Some(open) = open else { break };
@@ -318,7 +325,7 @@ impl Recorder {
         let mut keys = vec![first];
         let mut taken = vec![i];
         let is_mouse = first <= 6;
-        if !is_modifier(first) && !is_mouse {
+        if self.relative || !is_modifier(first) && !is_mouse {
             // Fast typing overlaps keys, so other input may come before this one goes up.
             taken.push(self.tap(i)?);
         } else {
@@ -511,7 +518,8 @@ mod tests {
         for i in 0..20 {
             let c = if i % 2 == 0 { '2' } else { '5' };
             r.key(t, c as Key, true, Some(c));
-            r.key(t + 60, c as Key, false, None);
+            // In games, only short taps become `type`.
+            r.key(t + if relative { 40 } else { 60 }, c as Key, false, None);
             t += pace + [0, 20, 40][i % 3];
         }
         r.finish(false)
@@ -525,6 +533,42 @@ mod tests {
         let lines: Vec<&str> = text.lines().map(|l| l.trim_start().split(' ').next().unwrap()).collect();
         assert_eq!(lines, ["repeat", "type", "wait", "type", "wait", "end"], "{text}");
         assert!(text.starts_with("repeat 10\n  type 2\n  wait 2"), "{text}");
+    }
+
+    #[test]
+    fn games_keep_how_long_keys_are_held() {
+        const SPACE: Key = 0x20;
+        let mut r = Recorder::new(10, true);
+        for (t, key, down, typed) in [
+            (0, 0x57, true, Some('w')),
+            (250, 0x57, false, None),
+            // A short jump in the middle of a step.
+            (500, 0x57, true, Some('w')),
+            (600, SPACE, true, Some(' ')),
+            (640, SPACE, false, None),
+            (780, 0x57, false, None),
+            // A slot switch while sprinting: a typed quote would not be a key press.
+            (1000, SHIFT, true, None),
+            (1100, 0x32, true, Some('"')),
+            (1140, 0x32, false, None),
+            (1200, SHIFT, false, None),
+            // Short, but overlapping.
+            (1500, 0x57, true, Some('w')),
+            (1520, 0x44, true, Some('d')),
+            (1540, 0x57, false, None),
+            (1560, 0x44, false, None),
+        ] {
+            r.key(t, key, down, typed);
+        }
+        r.mouse_button(2000, 0, 0, 1, true);
+        r.mouse_button(2200, 0, 0, 1, false);
+        let expected = [
+            "down w\nwait 250\nup w\nwait 250\ndown w\nwait 100\npress space\nwait 160\nup w\nwait 220",
+            "down shift\nwait 100\npress 2\nwait 80\nup shift\nwait 300",
+            "down w\nwait 20\ndown d\nwait 20\nup w\nwait 20\nup d\nwait 440",
+            "down mouseleft\nwait 200\nup mouseleft\n",
+        ];
+        assert_eq!(r.finish(false), expected.join("\n"));
     }
 
     #[test]

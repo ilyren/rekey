@@ -31,7 +31,7 @@ To open `.rekey` files with a double click, use Windows' "Open with" and pick `r
 
 - **Mouse moves/sec** limits how many mouse moves are kept. The position of every click is always kept.
 - **Exact timing** writes every single event with its timing. Without it, recordings are cleaned up: typing becomes `type`, taps become `press`, steady mouse paths become one `move`, and input that repeats at a similar pace becomes a `repeat` with average waits. Text typed without long pauses plays back faster than you typed it. Turn exact timing on when every millisecond counts, and for drawing.
-- **Relative mouse (games)** records how far the mouse moves instead of where it is. Use it for games that lock the cursor. It also keeps the pace between key presses, so switching slots does not happen too fast for the game. On the desktop, Windows' pointer acceleration makes relative moves inexact.
+- **Relative mouse (games)** records how far the mouse moves instead of where it is. Use it for games that lock the cursor. It also keeps the pace: keys and buttons held longer than 50 ms, or overlapping others, are written as `down`, `wait` and `up`. Only shorter taps become `type` or `press`. On the desktop, Windows' pointer acceleration makes relative moves inexact.
 
 ## Commands
 
