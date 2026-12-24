@@ -31,12 +31,14 @@ pub enum Cmd {
     For(String, Expr, Block),
     /// Runs the first block whose condition holds.
     If(Vec<(Expr, Block)>),
+    /// Leaves the innermost loop.
+    Break,
 }
 
 /// Command names, which can't be variables.
 const COMMANDS: &[&str] = &[
     "move", "moveby", "down", "up", "press", "type", "scroll", "hscroll", "wait", "repeat", "while", "for", "if",
-    "else", "end", "on", "remap",
+    "else", "end", "on", "remap", "break",
 ];
 
 #[rustfmt::skip]
@@ -185,6 +187,13 @@ impl Parser {
             ("if", _) => self.open(Kind::If { done: vec![], condition: Some(Expr::parse(code)?) }),
             ("else", []) => self.next_branch(None),
             ("else", ["if", ..]) => self.next_branch(Some(Expr::parse(&code["if".len()..])?)),
+            ("break", []) => {
+                let is_loop = |o: &Open| matches!(o.kind, Kind::Repeat(_) | Kind::While(_) | Kind::For(..));
+                if !self.outer.iter().any(is_loop) {
+                    return Err("'break' only works inside repeat, while and for".into());
+                }
+                self.push(Cmd::Break)
+            }
             ("end", []) => self.close(),
             _ => Err(format!("can't understand '{}'", line.trim_end())),
         }
@@ -312,6 +321,7 @@ mod tests {
             ("move 1", "Line 1: move needs x and y. Put math in parentheses: move (x + 10) y"),
             ("jump", "Line 1: can't understand 'jump'"),
             ("wait = 5", "Line 1: unexpected '='"),
+            ("if 1\nbreak\nend", "Line 2: 'break' only works inside repeat, while and for"),
             ("end", "Line 1: 'end' without a block to end"),
             ("else", "Line 1: 'else' without 'if'"),
             ("if 1\nelse\nelse\nend", "Line 3: 'else' without 'if'"),

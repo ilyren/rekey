@@ -61,6 +61,12 @@ pub fn read_input(input: impl BufRead, events: Sender<Event>) {
     }
 }
 
+/// Why a block ended before its last command.
+#[derive(PartialEq)]
+enum Exit {
+    Break,
+}
+
 /// How long `press` holds a key. Games that poll input miss zero-length presses.
 const PRESS_MS: f64 = 20.0;
 /// Pause between typed characters, so games see a double letter as two presses.
@@ -203,12 +209,13 @@ impl<'a> Player<'a> {
         self.stop.load(Ordering::Relaxed)
     }
 
-    fn run(&mut self, block: &[(usize, Cmd)]) -> Result<(), String> {
+    fn run(&mut self, block: &[(usize, Cmd)]) -> Result<Option<Exit>, String> {
         for (line, cmd) in block {
             if self.stopped() {
                 break;
             }
             self.line = *line;
+            let mut exit = None;
             match cmd {
                 Cmd::Set(name, value) => {
                     let value = value.eval(&self.vars)?;
@@ -236,28 +243,28 @@ impl<'a> Player<'a> {
                     self.wait(ms)?;
                 }
                 Cmd::Repeat(None, body) => {
-                    while !self.stopped() {
-                        self.endless_pass(body)?;
+                    while !self.stopped() && exit.is_none() {
+                        exit = self.endless_pass(body)?;
                     }
                 }
                 Cmd::While(condition, body) => {
-                    while !self.stopped() && condition.eval(&self.vars)?.is_true() {
-                        self.endless_pass(body)?;
+                    while !self.stopped() && exit.is_none() && condition.eval(&self.vars)?.is_true() {
+                        exit = self.endless_pass(body)?;
                         self.line = *line;
                     }
                 }
                 Cmd::For(name, range, body) => {
                     let (mut i, last) = range.range(&self.vars)?;
-                    while i <= last && !self.stopped() {
+                    while i <= last && !self.stopped() && exit.is_none() {
                         self.vars.insert(name.clone(), Value::Num(i));
-                        self.pass(body)?;
+                        exit = self.pass(body)?;
                         i += 1.0;
                     }
                 }
                 Cmd::If(branches) => {
                     for (condition, body) in branches {
                         if condition.eval(&self.vars)?.is_true() {
-                            self.run(body)?;
+                            exit = self.run(body)?;
                             break;
                         }
                     }
@@ -265,15 +272,23 @@ impl<'a> Player<'a> {
                 Cmd::Repeat(Some(count), body) => {
                     let count = self.num(count)? as u64;
                     for _ in 0..count {
-                        if self.stopped() {
+                        if self.stopped() || exit.is_some() {
                             break;
                         }
-                        self.pass(body)?;
+                        exit = self.pass(body)?;
                     }
                 }
+                Cmd::Break => return Ok(Some(Exit::Break)),
+            }
+            if exit == Some(Exit::Break) && !matches!(cmd, Cmd::If(_)) {
+                // It was for this loop.
+                exit = None;
+            }
+            if exit.is_some() {
+                return Ok(exit);
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn num(&self, expr: &Expr) -> Result<f64, String> {
@@ -313,19 +328,19 @@ impl<'a> Player<'a> {
         Ok(())
     }
 
-    fn pass(&mut self, body: &[(usize, Cmd)]) -> Result<(), String> {
+    fn pass(&mut self, body: &[(usize, Cmd)]) -> Result<Option<Exit>, String> {
         self.handle_events()?;
         self.run(body)
     }
 
-    fn endless_pass(&mut self, body: &[(usize, Cmd)]) -> Result<(), String> {
+    fn endless_pass(&mut self, body: &[(usize, Cmd)]) -> Result<Option<Exit>, String> {
         let start = Instant::now();
-        self.pass(body)?;
+        let exit = self.pass(body)?;
         if start.elapsed() < MIN_PASS {
             sleep(MIN_PASS);
             self.due = Instant::now();
         }
-        Ok(())
+        Ok(exit)
     }
 
     fn press(&mut self, keys: &[Key]) -> Result<(), String> {
@@ -521,6 +536,15 @@ mod tests {
     fn while_runs_until_its_condition_fails() {
         assert_eq!(play("x = 0\nwhile x < 2\nx = x + 1\nend\nmove x x"), ["Move(2, 2)"]);
         assert_eq!(try_play("x = 1\nwhile x < y\nend"), Err("Line 2: unknown variable 'y'".into()));
+    }
+
+    #[test]
+    fn break_leaves_only_the_innermost_loop() {
+        let text = "for i in 1..2\nrepeat\nif i > 0\nbreak\nend\ntype never\nend\nmove i 0\nend";
+        assert_eq!(play(text), ["Move(1, 0)", "Move(2, 0)"]);
+        for start in ["repeat 3", "while true", "for i in 1..3"] {
+            assert_eq!(play(&format!("{start}\ntype a\nbreak\nend\ntype b")), ["Type(\"a\")", "Type(\"b\")"]);
+        }
     }
 
     #[test]
