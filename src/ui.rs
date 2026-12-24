@@ -1,0 +1,482 @@
+//! The window, the global hotkeys and the recording hooks.
+
+use crate::player::{self, STOP};
+use crate::script::{self, EXT, Recorder};
+use std::cell::RefCell;
+use std::ffi::OsString;
+use std::io::Error;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::Ordering;
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_NOPREFIX, SS_RIGHT};
+use windows_sys::Win32::UI::Controls::Dialogs::*;
+use windows_sys::Win32::UI::Controls::*;
+use windows_sys::Win32::UI::HiDpi::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::{core::PCWSTR, w};
+
+// Control ids. 1 and 2 are reserved for OK and Cancel.
+const RECORD: i32 = 10;
+const PLAY: i32 = 11;
+const OPEN: i32 = 12;
+const SAVE: i32 = 13;
+const FPS_LABEL: i32 = 14;
+const FPS: i32 = 15;
+const TEXT: i32 = 16;
+const STATUS: i32 = 17;
+
+const WM_PLAY_DONE: u32 = WM_APP;
+const IDLE: &str = "Ready. F9 records, F10 plays, from any window.";
+
+struct Recording {
+    start: Instant,
+    recorder: Recorder,
+    hooks: [HHOOK; 2],
+}
+
+thread_local! {
+    static RECORDING: RefCell<Option<Recording>> = const { RefCell::new(None) };
+    static PLAYING: RefCell<Option<JoinHandle<Result<(), String>>>> = const { RefCell::new(None) };
+    static PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+pub fn run() {
+    unsafe {
+        let icc =
+            INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_STANDARD_CLASSES };
+        InitCommonControlsEx(&icc);
+
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: GetModuleHandleW(null()),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: (COLOR_BTNFACE + 1) as usize as HBRUSH,
+            lpszClassName: w!("rekey"),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&class);
+        let dpi = GetDpiForSystem() as i32;
+        let hwnd = CreateWindowExW(
+            0,
+            class.lpszClassName,
+            w!("rekey"),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            600 * dpi / 96,
+            460 * dpi / 96,
+            null_mut(),
+            null_mut(),
+            class.hInstance,
+            null(),
+        );
+        if hwnd.is_null() {
+            error(hwnd, &format!("Can't create the window: {}", Error::last_os_error()));
+            return;
+        }
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        for (id, key, name) in [(RECORD, VK_F9, "F9"), (PLAY, VK_F10, "F10")] {
+            if RegisterHotKey(hwnd, id, MOD_NOREPEAT, key.into()) == 0 {
+                error(hwnd, &format!("The {name} hotkey won't work: {}", Error::last_os_error()));
+            }
+        }
+        if let Some(path) = std::env::args_os().nth(1) {
+            load(hwnd, path.into());
+        }
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            // A multiline edit control closes its parent window on Esc.
+            if msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE as usize {
+                continue;
+            }
+            if IsDialogMessageW(hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    // Let the player release held keys before the process ends.
+    STOP.store(true, Ordering::Relaxed);
+    if let Some(thread) = PLAYING.take() {
+        let _ = thread.join();
+    }
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_CREATE => {
+                create_controls(hwnd);
+                set_fonts(hwnd);
+            }
+            WM_SIZE => layout(hwnd),
+            WM_DPICHANGED => {
+                set_fonts(hwnd);
+                let r = &*(lparam as *const RECT);
+                let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+            }
+            WM_GETMINMAXINFO => {
+                let info = &mut *(lparam as *mut MINMAXINFO);
+                let dpi = GetDpiForWindow(hwnd) as i32;
+                info.ptMinTrackSize = POINT { x: 560 * dpi / 96, y: 260 * dpi / 96 };
+            }
+            // Disabled means a message box or file dialog is open.
+            WM_HOTKEY if IsWindowEnabled(hwnd) != 0 => command(hwnd, wparam as i32),
+            WM_COMMAND if (wparam >> 16) as u32 == BN_CLICKED => command(hwnd, (wparam & 0xFFFF) as i32),
+            WM_PLAY_DONE => {
+                let result = PLAYING.take().map(|thread| thread.join());
+                show_state(hwnd, IDLE);
+                restore(hwnd);
+                if let Some(Ok(Err(e))) = result {
+                    error(hwnd, &e);
+                }
+            }
+            WM_CLOSE => {
+                STOP.store(true, Ordering::Relaxed);
+                if can_discard(hwnd) {
+                    DestroyWindow(hwnd);
+                }
+            }
+            WM_DESTROY => PostQuitMessage(0),
+            _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+        0
+    }
+}
+
+fn command(hwnd: HWND, id: i32) {
+    match id {
+        RECORD => toggle_record(hwnd),
+        PLAY => toggle_play(hwnd),
+        OPEN if can_discard(hwnd) => {
+            if let Some(path) = pick_file(hwnd, false) {
+                load(hwnd, path);
+            }
+        }
+        SAVE => save(hwnd),
+        _ => {}
+    }
+}
+
+fn is_recording() -> bool {
+    RECORDING.with_borrow(|r| r.is_some())
+}
+
+fn is_playing() -> bool {
+    PLAYING.with_borrow(|p| p.is_some())
+}
+
+fn toggle_record(hwnd: HWND) {
+    if is_playing() {
+        return;
+    }
+    if let Some(recording) = RECORDING.take() {
+        recording.hooks.iter().for_each(|&hook| _ = unsafe { UnhookWindowsHookEx(hook) });
+        let text = recording.recorder.finish();
+        if text.is_empty() {
+            show_state(hwnd, "Nothing was recorded.");
+        } else {
+            let text = wide(&text.replace('\n', "\r\n"));
+            unsafe {
+                // Replacing the selection, unlike setting the text, lets Ctrl+Z bring the old script back.
+                SendMessageW(control(hwnd, TEXT), EM_SETSEL, 0, -1);
+                SendMessageW(control(hwnd, TEXT), EM_REPLACESEL, 1, text.as_ptr() as LPARAM);
+            }
+            // A new recording must not silently save over the previous file.
+            set_path(hwnd, None);
+            show_state(hwnd, "Recorded. F10 plays it back.");
+        }
+        restore(hwnd);
+        return;
+    }
+
+    let Ok(fps) = get_text(control(hwnd, FPS)).parse() else {
+        return error(hwnd, "Mouse moves per second must be a number.");
+    };
+    unsafe {
+        let module = GetModuleHandleW(null());
+        let hooks = [
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), module, 0),
+            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0),
+        ];
+        if hooks.iter().any(|h| h.is_null()) {
+            let e = Error::last_os_error();
+            hooks.iter().filter(|h| !h.is_null()).for_each(|&h| _ = UnhookWindowsHookEx(h));
+            return error(hwnd, &format!("Can't record input: {e}"));
+        }
+        RECORDING.set(Some(Recording { start: Instant::now(), recorder: Recorder::new(fps), hooks }));
+        show_state(hwnd, "Recording. Press F9 to stop.");
+        ShowWindow(hwnd, SW_MINIMIZE);
+    }
+}
+
+fn toggle_play(hwnd: HWND) {
+    if is_recording() {
+        return;
+    }
+    if is_playing() {
+        STOP.store(true, Ordering::Relaxed);
+        return;
+    }
+    let cmds = match script::parse(&get_text(control(hwnd, TEXT))) {
+        Ok(cmds) => cmds,
+        Err(e) => return error(hwnd, &e),
+    };
+    STOP.store(false, Ordering::Relaxed);
+    unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+    let window = hwnd as usize;
+    PLAYING.set(Some(thread::spawn(move || {
+        let result = player::play(&cmds);
+        unsafe { PostMessageW(window as HWND, WM_PLAY_DONE, 0, 0) };
+        result
+    })));
+    show_state(hwnd, "Playing. Press F10 to stop.");
+}
+
+fn with_recorder(f: impl FnOnce(&mut Recorder, u64)) {
+    RECORDING.with_borrow_mut(|r| {
+        if let Some(r) = r {
+            f(&mut r.recorder, r.start.elapsed().as_millis() as u64);
+        }
+    });
+}
+
+unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        if code == HC_ACTION as i32 {
+            let info = &*(lparam as *const KBDLLHOOKSTRUCT);
+            let vk = info.vkCode as u16;
+            if vk != VK_F9 && vk != VK_F10 {
+                let key = if info.flags & LLKHF_EXTENDED != 0 { vk | EXT } else { vk };
+                with_recorder(|r, t| r.key(t, key, info.flags & LLKHF_UP == 0));
+            }
+        }
+        CallNextHookEx(null_mut(), code, wparam, lparam)
+    }
+}
+
+unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        if code == HC_ACTION as i32 {
+            let info = &*(lparam as *const MSLLHOOKSTRUCT);
+            let POINT { x, y } = info.pt;
+            let data = (info.mouseData >> 16) as u16;
+            let xbutton = data.wrapping_add(VK_XBUTTON1 - 1);
+            with_recorder(|r, t| match wparam as u32 {
+                WM_MOUSEMOVE => r.mouse_move(t, x, y),
+                WM_LBUTTONDOWN => r.mouse_button(t, x, y, VK_LBUTTON, true),
+                WM_LBUTTONUP => r.mouse_button(t, x, y, VK_LBUTTON, false),
+                WM_RBUTTONDOWN => r.mouse_button(t, x, y, VK_RBUTTON, true),
+                WM_RBUTTONUP => r.mouse_button(t, x, y, VK_RBUTTON, false),
+                WM_MBUTTONDOWN => r.mouse_button(t, x, y, VK_MBUTTON, true),
+                WM_MBUTTONUP => r.mouse_button(t, x, y, VK_MBUTTON, false),
+                WM_XBUTTONDOWN => r.mouse_button(t, x, y, xbutton, true),
+                WM_XBUTTONUP => r.mouse_button(t, x, y, xbutton, false),
+                WM_MOUSEWHEEL => r.scroll(t, x, y, data as i16),
+                _ => {}
+            });
+        }
+        CallNextHookEx(null_mut(), code, wparam, lparam)
+    }
+}
+
+fn load(hwnd: HWND, path: PathBuf) {
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\n', "\r\n");
+            set_text(control(hwnd, TEXT), &text);
+            set_path(hwnd, Some(path));
+        }
+        Err(e) => error(hwnd, &format!("Can't open {}: {e}", path.display())),
+    }
+}
+
+fn save(hwnd: HWND) {
+    let Some(path) = PATH.with_borrow(|p| p.clone()).or_else(|| pick_file(hwnd, true)) else {
+        return;
+    };
+    match std::fs::write(&path, get_text(control(hwnd, TEXT))) {
+        Ok(()) => {
+            unsafe { SendMessageW(control(hwnd, TEXT), EM_SETMODIFY, 0, 0) };
+            set_text(control(hwnd, STATUS), &format!("Saved {}", path.display()));
+            set_path(hwnd, Some(path));
+        }
+        Err(e) => error(hwnd, &format!("Can't save {}: {e}", path.display())),
+    }
+}
+
+fn pick_file(hwnd: HWND, saving: bool) -> Option<PathBuf> {
+    let mut buffer = [0u16; 1024];
+    unsafe {
+        let mut dialog = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: hwnd,
+            lpstrFilter: w!("Rekey scripts (*.rekey)\0*.rekey\0All files\0*.*\0"),
+            lpstrFile: buffer.as_mut_ptr(),
+            nMaxFile: buffer.len() as u32,
+            lpstrDefExt: w!("rekey"),
+            Flags: OFN_FILEMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY,
+            ..std::mem::zeroed()
+        };
+        let ok = if saving { GetSaveFileNameW(&mut dialog) } else { GetOpenFileNameW(&mut dialog) };
+        if ok == 0 {
+            return None;
+        }
+    }
+    let len = buffer.iter().position(|&c| c == 0)?;
+    Some(OsString::from_wide(&buffer[..len]).into())
+}
+
+fn can_discard(hwnd: HWND) -> bool {
+    unsafe {
+        let text = control(hwnd, TEXT);
+        SendMessageW(text, EM_GETMODIFY, 0, 0) == 0
+            || GetWindowTextLengthW(text) == 0
+            || MessageBoxW(hwnd, w!("Discard unsaved changes?"), w!("rekey"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2)
+                == IDYES
+    }
+}
+
+fn error(hwnd: HWND, message: &str) {
+    unsafe { MessageBoxW(hwnd, wide(message).as_ptr(), w!("rekey"), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
+}
+
+fn set_path(hwnd: HWND, path: Option<PathBuf>) {
+    let title = match path.as_ref().and_then(|p| p.file_name()) {
+        Some(name) => format!("{} - rekey", name.display()),
+        None => "rekey".to_string(),
+    };
+    set_text(hwnd, &title);
+    PATH.set(path);
+}
+
+fn show_state(hwnd: HWND, status: &str) {
+    let (recording, playing) = (is_recording(), is_playing());
+    set_text(control(hwnd, RECORD), if recording { "Stop (F9)" } else { "Record (F9)" });
+    set_text(control(hwnd, PLAY), if playing { "Stop (F10)" } else { "Play (F10)" });
+    set_text(control(hwnd, STATUS), status);
+    let idle = !recording && !playing;
+    for (id, enabled) in [(RECORD, !playing), (PLAY, !recording), (OPEN, idle), (SAVE, idle), (FPS, idle), (TEXT, idle)]
+    {
+        unsafe { EnableWindow(control(hwnd, id), enabled.into()) };
+    }
+}
+
+fn restore(hwnd: HWND) {
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+    }
+}
+
+fn create_controls(hwnd: HWND) {
+    let edit = WS_TABSTOP | ES_AUTOHSCROLL as u32;
+    let editor = edit | WS_VSCROLL | WS_HSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32;
+    let label = SS_CENTERIMAGE | SS_NOPREFIX;
+    let controls: [(i32, PCWSTR, PCWSTR, u32); 8] = [
+        (RECORD, w!("BUTTON"), w!("Record (F9)"), WS_TABSTOP),
+        (PLAY, w!("BUTTON"), w!("Play (F10)"), WS_TABSTOP),
+        (OPEN, w!("BUTTON"), w!("&Open"), WS_TABSTOP),
+        (SAVE, w!("BUTTON"), w!("&Save"), WS_TABSTOP),
+        (FPS_LABEL, w!("STATIC"), w!("Mouse moves/sec"), label | SS_RIGHT),
+        (FPS, w!("EDIT"), w!("30"), edit | ES_NUMBER as u32),
+        (TEXT, w!("EDIT"), w!(""), editor),
+        (STATUS, w!("STATIC"), w!(""), label),
+    ];
+    for (id, class, text, style) in controls {
+        let border = if id == FPS || id == TEXT { WS_EX_CLIENTEDGE } else { 0 };
+        let style = WS_CHILD | WS_VISIBLE | style;
+        unsafe {
+            CreateWindowExW(border, class, text, style, 0, 0, 0, 0, hwnd, id as usize as HMENU, null_mut(), null())
+        };
+    }
+    unsafe {
+        SendMessageW(control(hwnd, TEXT), EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
+        SendMessageW(control(hwnd, FPS), EM_SETLIMITTEXT, 4, 0);
+    }
+    show_state(hwnd, IDLE);
+}
+
+fn layout(hwnd: HWND) {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd) as i32;
+        let mut client: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut client);
+        let (w, h) = (client.right * 96 / dpi, client.bottom * 96 / dpi);
+        for (id, x, y, width, height) in [
+            (RECORD, 12, 12, 100, 30),
+            (PLAY, 118, 12, 100, 30),
+            (OPEN, 236, 12, 70, 30),
+            (SAVE, 312, 12, 70, 30),
+            (FPS_LABEL, w - 162, 12, 104, 30),
+            (FPS, w - 52, 15, 40, 24),
+            (TEXT, 12, 54, w - 24, h - 90),
+            (STATUS, 12, h - 30, w - 24, 24),
+        ] {
+            let s = |v: i32| v * dpi / 96;
+            MoveWindow(control(hwnd, id), s(x), s(y), s(width), s(height), 1);
+        }
+    }
+}
+
+fn set_fonts(hwnd: HWND) {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd) as i32;
+        let font = |px: i32, face: PCWSTR| {
+            CreateFontW(
+                -px * dpi / 96,
+                0,
+                0,
+                0,
+                FW_NORMAL as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as _,
+                0,
+                0,
+                CLEARTYPE_QUALITY as _,
+                0,
+                face,
+            )
+        };
+        let old = [RECORD, TEXT].map(|id| SendMessageW(control(hwnd, id), WM_GETFONT, 0, 0));
+        let (ui, mono) = (font(12, w!("Segoe UI")), font(14, w!("Consolas")));
+        for id in RECORD..=STATUS {
+            let font = if id == TEXT { mono } else { ui };
+            SendMessageW(control(hwnd, id), WM_SETFONT, font as WPARAM, 1);
+        }
+        old.iter().for_each(|&font| _ = DeleteObject(font as HGDIOBJ));
+    }
+}
+
+fn control(hwnd: HWND, id: i32) -> HWND {
+    unsafe { GetDlgItem(hwnd, id) }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+fn set_text(hwnd: HWND, text: &str) {
+    unsafe { SetWindowTextW(hwnd, wide(text).as_ptr()) };
+}
+
+fn get_text(hwnd: HWND) -> String {
+    unsafe {
+        let mut buffer = vec![0u16; GetWindowTextLengthW(hwnd) as usize + 1];
+        let len = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
+        String::from_utf16_lossy(&buffer[..len as usize])
+    }
+}
