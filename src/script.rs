@@ -4,6 +4,7 @@ use crate::expr::{Expr, Value, is_name};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::{replace, take};
+use std::sync::OnceLock;
 
 /// Windows virtual-key code, plus `EXT` for extended keys. Mouse buttons have VK codes too.
 pub type Key = u16;
@@ -392,11 +393,37 @@ pub fn parse_combo(s: &str) -> Result<Vec<Key>, String> {
     s.split('+').map(parse_key).collect()
 }
 
-pub fn check_trigger(key: Key) -> Result<(), String> {
-    match key_name(key).as_str() {
-        name @ ("f9" | "f10") => Err(format!("{name} controls rekey, so scripts can't take it over")),
-        _ => Ok(()),
+/// The global hotkeys of rekey itself. The stop key also starts playing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ControlKeys {
+    pub record: Key,
+    pub stop: Key,
+}
+
+impl Default for ControlKeys {
+    fn default() -> Self {
+        ControlKeys { record: 0x78, stop: 0x79 }
     }
+}
+
+impl ControlKeys {
+    fn check_trigger(self, key: Key) -> Result<(), String> {
+        if key == self.record || key == self.stop {
+            return Err(format!("{} controls rekey, so scripts can't take it over", key_name(key)));
+        }
+        Ok(())
+    }
+}
+
+/// Set once at the start, before anything is parsed.
+pub static CONTROL_KEYS: OnceLock<ControlKeys> = OnceLock::new();
+
+pub fn control_keys() -> ControlKeys {
+    CONTROL_KEYS.get().copied().unwrap_or_default()
+}
+
+pub fn check_trigger(key: Key) -> Result<(), String> {
+    control_keys().check_trigger(key)
 }
 
 /// Cuts off a trailing comment.
@@ -463,6 +490,12 @@ pub fn parse(text: &str) -> Result<Script, String> {
     Ok(script)
 }
 
+/// The line that an error from `parse` or `Player::play` is about.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn error_line(error: &str) -> Option<usize> {
+    error.strip_prefix("Line ")?.split_once(':')?.0.parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,6 +518,14 @@ mod tests {
     #[test]
     fn a_hotkey_can_use_swapped_modifiers() {
         assert!(parse("remap capslock ctrl\nremap ctrl capslock\non ctrl+x\nend").is_ok());
+    }
+
+    #[test]
+    fn only_the_chosen_control_keys_are_off_limits() {
+        let keys = ControlKeys { record: 0x76, stop: 0x77 };
+        assert_eq!(keys.check_trigger(0x77), Err("f8 controls rekey, so scripts can't take it over".into()));
+        assert!(keys.check_trigger(0x76).is_err());
+        assert!(keys.check_trigger(0x78).is_ok() && keys.check_trigger(0x79).is_ok());
     }
 
     #[test]
@@ -523,6 +564,10 @@ mod tests {
             ("\nrepeat 2\nwait 1", "Line 2: this block has no 'end'"),
         ] {
             assert_eq!(parse(text).err().as_deref(), Some(error));
+            assert_eq!(Some(error_line(error)), error[5..].split(':').next().map(|n| n.parse().ok()), "{error}");
         }
+        assert_eq!(error_line("Line 120: unknown key ':'"), Some(120));
+        assert_eq!(error_line("Input line 3: can't understand 'jump'"), None);
+        assert_eq!(error_line("Can't watch input: denied"), None);
     }
 }

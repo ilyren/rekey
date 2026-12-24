@@ -1,6 +1,7 @@
 //! The window, the global hotkeys and the recording hooks.
 
 use crate::input;
+use crate::options;
 use crate::player::{self, Action, Event, Player};
 use crate::recorder::Recorder;
 use crate::script::{self, EXT, Key};
@@ -8,7 +9,7 @@ use crate::triggers::{Reaction, Triggers};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::io::{Error, Write};
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,13 +18,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::Diagnostics::Debug::Beep;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_NOPREFIX};
+use windows_sys::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_NOPREFIX, SS_NOTIFY, SS_RIGHT};
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Input::*;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::{core::PCWSTR, w};
 
@@ -32,15 +35,26 @@ const RECORD: i32 = 10;
 const PLAY: i32 = 11;
 const OPEN: i32 = 12;
 const SAVE: i32 = 13;
-const FPS_LABEL: i32 = 14;
-const FPS: i32 = 15;
-const TEXT: i32 = 16;
-const EXACT: i32 = 17;
-const RELATIVE: i32 = 18;
-const STATUS: i32 = 19;
+const SAVE_AS: i32 = 14;
+const HELP: i32 = 15;
+const SOUNDS: i32 = 16;
+const OPTIONS_LABEL: i32 = 17;
+const FPS_LABEL: i32 = 18;
+const FPS: i32 = 19;
+const TEXT: i32 = 20;
+const EXACT: i32 = 21;
+const RELATIVE: i32 = 22;
+const LINE: i32 = 23;
+const STATUS: i32 = 24;
 
 const WM_PLAY_DONE: u32 = WM_APP;
-const IDLE: &str = "Ready. F9 records, F10 plays, from any window.";
+const DOCS_URL: PCWSTR = w!("https://github.com/ilyren/rekey/blob/main/DOCS.md");
+
+/// Pitch and milliseconds. Heard in games, where the window can't be seen.
+type Sound = &'static [(u32, u32)];
+const STARTED: Sound = &[(880, 80)];
+const ENDED: Sound = &[(440, 80)];
+const REFUSED: Sound = &[(220, 60), (220, 60)];
 
 /// Set by `--play`: play right away, take commands from stdin, print errors, and quit when done.
 static AUTO: AtomicBool = AtomicBool::new(false);
@@ -66,22 +80,35 @@ thread_local! {
     static RECORDING: RefCell<Option<Recording>> = const { RefCell::new(None) };
     static LISTENING: RefCell<Option<Listening>> = const { RefCell::new(None) };
     static PLAYING: RefCell<Option<JoinHandle<Result<(), String>>>> = const { RefCell::new(None) };
+    /// Whether playing started from our window, and not with the stop key in another program.
+    static PLAYED_FROM_WINDOW: Cell<bool> = const { Cell::new(false) };
+    /// The control to focus when the window becomes active again.
+    static LAST_FOCUS: Cell<HWND> = const { Cell::new(null_mut()) };
+    /// The text is a recording that nobody has edited, so the next one can replace it without asking.
+    static UNTOUCHED_RECORDING: Cell<bool> = const { Cell::new(false) };
+    static SHOWN_LINE: Cell<isize> = const { Cell::new(0) };
     static PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
 /// Returns the exit code.
 pub fn run() -> i32 {
-    let mut path = None;
-    for arg in std::env::args_os().skip(1) {
-        if arg == "--play" {
-            AUTO.store(true, Ordering::Relaxed);
-        } else {
-            path = Some(PathBuf::from(arg));
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // Known before the rest, because it decides where errors go.
+    AUTO.store(args.iter().any(|arg| arg == "--play"), Ordering::Relaxed);
+    let options = match options::parse(args) {
+        Ok(options) => options,
+        Err(e) => {
+            error(null_mut(), &e);
+            return 1;
         }
-    }
+    };
+    script::CONTROL_KEYS.get_or_init(|| options.keys);
+    let (record_key, stop_key) = key_labels();
     unsafe {
-        let icc =
-            INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_STANDARD_CLASSES };
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES,
+        };
         InitCommonControlsEx(&icc);
 
         let class = WNDCLASSW {
@@ -101,7 +128,7 @@ pub fn run() -> i32 {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            600 * dpi / 96,
+            640 * dpi / 96,
             460 * dpi / 96,
             null_mut(),
             null_mut(),
@@ -113,16 +140,27 @@ pub fn run() -> i32 {
             return 1;
         }
         ShowWindow(hwnd, if is_auto() { SW_SHOWMINNOACTIVE } else { SW_SHOWNORMAL });
-        // With --play there is nothing to record, and playing takes F10 itself.
+        // With --play there is nothing to record, and playing takes the stop key itself.
         if !is_auto() {
-            if RegisterHotKey(hwnd, RECORD, MOD_NOREPEAT, VK_F9.into()) == 0 {
-                error(hwnd, &format!("The F9 hotkey won't work: {}", Error::last_os_error()));
-            }
-            if let Err(e) = take_stop_key(hwnd) {
-                error(hwnd, &e);
+            let can_record = RegisterHotKey(hwnd, RECORD, MOD_NOREPEAT, options.keys.record.into()) != 0;
+            match (can_record, take_stop_key(hwnd)) {
+                (true, Ok(())) => {}
+                (true, Err(e)) => error(hwnd, &e),
+                (false, Ok(())) => error(
+                    hwnd,
+                    &format!(
+                        "{record_key} won't work, because another program uses it. Close that program and open rekey again, or use the Record button."
+                    ),
+                ),
+                (false, Err(_)) => error(
+                    hwnd,
+                    &format!(
+                        "{record_key} and {stop_key} are already in use, most likely by another rekey. Close it, then open this one again."
+                    ),
+                ),
             }
         }
-        if let Some(path) = path {
+        if let Some(path) = options.path {
             load(hwnd, path);
         }
         if is_auto() {
@@ -134,16 +172,26 @@ pub fn run() -> i32 {
             }
         }
 
+        let shortcut = |modifiers, key: u16, id: i32| ACCEL { fVirt: FVIRTKEY | modifiers, key, cmd: id as u16 };
+        let shortcuts = [
+            shortcut(FCONTROL, VK_O, OPEN),
+            shortcut(FCONTROL, VK_S, SAVE),
+            shortcut(FCONTROL | FSHIFT, VK_S, SAVE_AS),
+            shortcut(0, VK_F1, HELP),
+        ];
+        let shortcuts = CreateAcceleratorTableW(shortcuts.as_ptr(), shortcuts.len() as i32);
+
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             // A multiline edit control closes its parent window on Esc.
             if msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE as usize {
                 continue;
             }
-            if IsDialogMessageW(hwnd, &msg) == 0 {
+            if TranslateAcceleratorW(hwnd, shortcuts, &msg) == 0 && IsDialogMessageW(hwnd, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            show_line(hwnd);
         }
     }
     stop_listening();
@@ -155,12 +203,24 @@ pub fn run() -> i32 {
     (is_auto() && FAILED.load(Ordering::Relaxed)).into()
 }
 
-/// F10 has to be able to stop every script, so nothing plays without it.
+/// The names of the record and stop keys, as the window shows them.
+fn key_labels() -> (String, String) {
+    let keys = script::control_keys();
+    (script::key_name(keys.record).to_uppercase(), script::key_name(keys.stop).to_uppercase())
+}
+
+fn idle_status() -> String {
+    let (record, stop) = key_labels();
+    format!("Ready. {record} records, {stop} plays, from any window.")
+}
+
+/// The stop key has to be able to stop every script, so nothing plays without it.
 fn take_stop_key(hwnd: HWND) -> Result<(), String> {
     if !HAS_STOP_KEY.load(Ordering::Relaxed) {
-        if unsafe { RegisterHotKey(hwnd, PLAY, MOD_NOREPEAT, VK_F10.into()) } == 0 {
+        if unsafe { RegisterHotKey(hwnd, PLAY, MOD_NOREPEAT, script::control_keys().stop.into()) } == 0 {
             let e = Error::last_os_error();
-            return Err(format!("Can't play scripts without F10 to stop them. Is another rekey open? {e}"));
+            let (_, stop) = key_labels();
+            return Err(format!("Can't play scripts without {stop} to stop them. Is another rekey open? {e}"));
         }
         HAS_STOP_KEY.store(true, Ordering::Relaxed);
     }
@@ -188,11 +248,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             WM_GETMINMAXINFO => {
                 let info = &mut *(lparam as *mut MINMAXINFO);
                 let dpi = GetDpiForWindow(hwnd) as i32;
-                info.ptMinTrackSize = POINT { x: 560 * dpi / 96, y: 260 * dpi / 96 };
+                info.ptMinTrackSize = POINT { x: 640 * dpi / 96, y: 260 * dpi / 96 };
             }
             // Disabled means a message box or file dialog is open.
             WM_HOTKEY if IsWindowEnabled(hwnd) != 0 => command(hwnd, wparam as i32),
-            WM_COMMAND if (wparam >> 16) as u32 == BN_CLICKED => command(hwnd, (wparam & 0xFFFF) as i32),
+            WM_COMMAND => match ((wparam & 0xFFFF) as i32, (wparam >> 16) as u32) {
+                (TEXT, EN_CHANGE) => text_changed(hwnd),
+                // 1 means a keyboard shortcut.
+                (id, BN_CLICKED | 1) => command(hwnd, id),
+                _ => {}
+            },
+            WM_ACTIVATE => {
+                let focus = GetFocus();
+                if (wparam & 0xFFFF) as u32 == WA_INACTIVE && IsChild(hwnd, focus) != 0 {
+                    LAST_FOCUS.set(focus);
+                }
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            WM_SETFOCUS => focus_control(hwnd),
             WM_INPUT => {
                 record_raw_move(lparam);
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -200,12 +273,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             WM_PLAY_DONE => {
                 stop_listening();
                 let result = PLAYING.take().map(|thread| thread.join());
-                show_state(hwnd, IDLE);
-                if !is_auto() {
+                let status = match result {
+                    Some(Ok(Ok(()))) if !STOP.load(Ordering::Relaxed) => "Finished.",
+                    Some(Ok(Ok(()))) => "Stopped.",
+                    _ => "Stopped by an error.",
+                };
+                show_state(hwnd, &format!("{status} {} plays it again.", key_labels().1));
+                play_sound(hwnd, ENDED);
+                // Don't take the focus from a game that the stop key was pressed in.
+                if !is_auto() && PLAYED_FROM_WINDOW.get() {
                     restore(hwnd);
                 }
                 if let Some(Ok(Err(e))) = result {
-                    error(hwnd, &e);
+                    script_error(hwnd, &e);
                 }
                 if is_auto() {
                     PostQuitMessage(0);
@@ -213,9 +293,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             }
             WM_CLOSE => {
                 STOP.store(true, Ordering::Relaxed);
-                if can_discard(hwnd) {
+                if can_close(hwnd) {
                     DestroyWindow(hwnd);
                 }
+            }
+            // Signing out doesn't send WM_CLOSE. Disabled means that a dialog is already open.
+            WM_QUERYENDSESSION => {
+                STOP.store(true, Ordering::Relaxed);
+                let can_end = if IsWindowEnabled(hwnd) != 0 { can_close(hwnd) } else { !is_unsaved(hwnd) };
+                return can_end.into();
             }
             WM_DESTROY => PostQuitMessage(0),
             _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -226,6 +312,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
 
 fn command(hwnd: HWND, id: i32) {
     match id {
+        // Shortcuts arrive even while the buttons are disabled.
+        OPEN | SAVE | SAVE_AS if is_recording() || is_playing() => {}
         RECORD => toggle_record(hwnd),
         PLAY => toggle_play(hwnd),
         OPEN if can_discard(hwnd) => {
@@ -233,7 +321,9 @@ fn command(hwnd: HWND, id: i32) {
                 load(hwnd, path);
             }
         }
-        SAVE => save(hwnd),
+        SAVE => _ = save(hwnd, false),
+        SAVE_AS => _ = save(hwnd, true),
+        HELP => open_docs(hwnd),
         _ => {}
     }
 }
@@ -247,28 +337,42 @@ fn is_playing() -> bool {
 }
 
 fn toggle_record(hwnd: HWND) {
-    if is_playing() || is_auto() {
+    if is_auto() {
         return;
+    }
+    if is_playing() {
+        return play_sound(hwnd, REFUSED);
     }
     if let Some(recording) = RECORDING.take() {
         unhook(&recording.hooks);
         // Fails harmlessly if relative recording was off.
         watch_raw_mouse(hwnd, false);
+        play_sound(hwnd, ENDED);
         let text = recording.recorder.finish(is_checked(hwnd, EXACT));
+        show_state(hwnd, &idle_status());
+        restore(hwnd);
         if text.is_empty() {
             show_state(hwnd, "Nothing was recorded.");
         } else {
+            // Ctrl+Z only goes back one step, so it can't be the only way to get unsaved changes back.
+            let question = w!("The recording replaces the script in the window. Save your changes to it first?");
+            while is_unsaved(hwnd)
+                && !UNTOUCHED_RECORDING.get()
+                && ask(hwnd, question, MB_YESNO) == IDYES
+                && !save(hwnd, false)
+            {}
             let text = wide(&text.replace('\n', "\r\n"));
             unsafe {
                 // Replacing the selection, unlike setting the text, lets Ctrl+Z bring the old script back.
                 SendMessageW(control(hwnd, TEXT), EM_SETSEL, 0, -1);
                 SendMessageW(control(hwnd, TEXT), EM_REPLACESEL, 1, text.as_ptr() as LPARAM);
+                SendMessageW(control(hwnd, TEXT), EM_SETMODIFY, 1, 0);
             }
+            UNTOUCHED_RECORDING.set(true);
             // A new recording must not silently save over the previous file.
             set_path(hwnd, None);
-            show_state(hwnd, "Recorded. F10 plays it back.");
+            show_state(hwnd, &format!("Recorded, including everything you typed. {} plays it back.", key_labels().1));
         }
-        restore(hwnd);
         return;
     }
 
@@ -286,7 +390,8 @@ fn toggle_record(hwnd: HWND) {
         return error(hwnd, &format!("Can't record relative mouse movement: {e}"));
     }
     RECORDING.set(Some(Recording { start: Instant::now(), recorder: Recorder::new(fps, relative), hooks }));
-    show_state(hwnd, "Recording. Press F9 to stop.");
+    show_state(hwnd, &format!("Recording. Press {} to stop.", key_labels().0));
+    play_sound(hwnd, STARTED);
     unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
 }
 
@@ -313,15 +418,21 @@ fn unhook(hooks: &[HHOOK]) {
 
 fn toggle_play(hwnd: HWND) {
     if is_recording() {
-        return;
+        return play_sound(hwnd, REFUSED);
     }
     if is_playing() {
         STOP.store(true, Ordering::Relaxed);
         return;
     }
-    let script = match script::parse(&get_text(control(hwnd, TEXT))) {
+    let text = get_text(control(hwnd, TEXT));
+    if text.trim().is_empty() && !is_auto() {
+        play_sound(hwnd, REFUSED);
+        let (record, _) = key_labels();
+        return show_state(hwnd, &format!("Nothing to play. Press {record} to record, or write a script here."));
+    }
+    let script = match script::parse(&text) {
         Ok(script) => script,
-        Err(e) => return error(hwnd, &e),
+        Err(e) => return script_error(hwnd, &e),
     };
     if let Err(e) = take_stop_key(hwnd) {
         return error(hwnd, &e);
@@ -341,6 +452,7 @@ fn toggle_play(hwnd: HWND) {
         }
     }
     STOP.store(false, Ordering::Relaxed);
+    PLAYED_FROM_WINDOW.set(unsafe { GetForegroundWindow() } == hwnd);
     if !is_auto() {
         unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
     }
@@ -359,7 +471,8 @@ fn toggle_play(hwnd: HWND) {
             return error(hwnd, &format!("Can't start playing: {e}"));
         }
     }
-    show_state(hwnd, "Playing. Press F10 to stop.");
+    show_state(hwnd, &format!("Playing. Press {} to stop.", key_labels().1));
+    play_sound(hwnd, STARTED);
 }
 
 fn stop_listening() {
@@ -457,7 +570,8 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         if code == HC_ACTION as i32 {
             let info = &*(lparam as *const KBDLLHOOKSTRUCT);
             let vk = info.vkCode as u16;
-            if vk != VK_F9 && vk != VK_F10 {
+            let keys = script::control_keys();
+            if vk != keys.record && vk != keys.stop {
                 let key = if info.flags & LLKHF_EXTENDED != 0 { vk | EXT } else { vk };
                 let down = info.flags & LLKHF_UP == 0;
                 with_recorder(|r, t| {
@@ -515,27 +629,41 @@ fn load(hwnd: HWND, path: PathBuf) {
             let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\n', "\r\n");
             set_text(control(hwnd, TEXT), &text);
             set_path(hwnd, Some(path));
+            show_state(hwnd, &idle_status());
         }
         Err(e) => error(hwnd, &format!("Can't open {}: {e}", path.display())),
     }
 }
 
-fn save(hwnd: HWND) {
-    let Some(path) = PATH.with_borrow(|p| p.clone()).or_else(|| pick_file(hwnd, true)) else {
-        return;
+/// Returns whether the script is saved now.
+fn save(hwnd: HWND, ask_where: bool) -> bool {
+    let known = if ask_where { None } else { PATH.with_borrow(|p| p.clone()) };
+    let Some(path) = known.or_else(|| pick_file(hwnd, true)) else {
+        return false;
     };
     match std::fs::write(&path, get_text(control(hwnd, TEXT))) {
         Ok(()) => {
             unsafe { SendMessageW(control(hwnd, TEXT), EM_SETMODIFY, 0, 0) };
             set_text(control(hwnd, STATUS), &format!("Saved {}", path.display()));
             set_path(hwnd, Some(path));
+            true
         }
-        Err(e) => error(hwnd, &format!("Can't save {}: {e}", path.display())),
+        Err(e) => {
+            error(hwnd, &format!("Can't save {}: {e}", path.display()));
+            false
+        }
     }
 }
 
 fn pick_file(hwnd: HWND, saving: bool) -> Option<PathBuf> {
     let mut buffer = [0u16; 1024];
+    if let Some(path) = PATH.with_borrow(|p| p.clone()).filter(|_| saving) {
+        let name: Vec<u16> = path.as_os_str().encode_wide().collect();
+        // Leaves room for the 0 at the end.
+        if name.len() < buffer.len() {
+            buffer[..name.len()].copy_from_slice(&name);
+        }
+    }
     unsafe {
         let mut dialog = OPENFILENAMEW {
             lStructSize: size_of::<OPENFILENAMEW>() as u32,
@@ -556,14 +684,52 @@ fn pick_file(hwnd: HWND, saving: bool) -> Option<PathBuf> {
     Some(OsString::from_wide(&buffer[..len]).into())
 }
 
+fn is_unsaved(hwnd: HWND) -> bool {
+    let text = control(hwnd, TEXT);
+    unsafe { SendMessageW(text, EM_GETMODIFY, 0, 0) != 0 && GetWindowTextLengthW(text) > 0 }
+}
+
+fn ask(hwnd: HWND, question: PCWSTR, buttons: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    unsafe { MessageBoxW(hwnd, question, w!("rekey"), buttons | MB_ICONWARNING | MB_SETFOREGROUND) }
+}
+
 fn can_discard(hwnd: HWND) -> bool {
-    unsafe {
-        let text = control(hwnd, TEXT);
-        SendMessageW(text, EM_GETMODIFY, 0, 0) == 0
-            || GetWindowTextLengthW(text) == 0
-            || MessageBoxW(hwnd, w!("Discard unsaved changes?"), w!("rekey"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2)
-                == IDYES
+    if !is_unsaved(hwnd) {
+        return true;
     }
+    restore(hwnd);
+    match ask(hwnd, w!("Save changes to this script?"), MB_YESNOCANCEL) {
+        IDYES => save(hwnd, false),
+        IDNO => true,
+        _ => false,
+    }
+}
+
+fn can_close(hwnd: HWND) -> bool {
+    if is_recording() {
+        // Puts the recording in the window, so it counts as unsaved.
+        toggle_record(hwnd);
+    }
+    can_discard(hwnd)
+}
+
+fn open_docs(hwnd: HWND) {
+    let result = unsafe { ShellExecuteW(hwnd, w!("open"), DOCS_URL, null(), null(), SW_SHOWNORMAL) };
+    // Up to 32 is an error code.
+    if result as usize <= 32 {
+        error(
+            hwnd,
+            "Can't open the browser. The documentation is at https://github.com/ilyren/rekey/blob/main/DOCS.md",
+        );
+    }
+}
+
+fn play_sound(hwnd: HWND, sound: Sound) {
+    if is_auto() || !is_checked(hwnd, SOUNDS) {
+        return;
+    }
+    // Beep waits until the tone ends, which would hold up the hooks. Without a thread there is just no sound.
+    _ = thread::Builder::new().spawn(|| sound.iter().for_each(|&(pitch, ms)| _ = unsafe { Beep(pitch, ms) }));
 }
 
 fn print_error(message: &str) {
@@ -579,26 +745,79 @@ fn error(hwnd: HWND, message: &str) {
     unsafe { MessageBoxW(hwnd, wide(message).as_ptr(), w!("rekey"), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
 }
 
+/// Shows the error, with the line it names selected in the editor.
+fn script_error(hwnd: HWND, message: &str) {
+    if let Some(line) = script::error_line(message).filter(|_| !is_auto()) {
+        restore(hwnd);
+        let text = control(hwnd, TEXT);
+        unsafe {
+            let start = SendMessageW(text, EM_LINEINDEX, line - 1, 0);
+            if start >= 0 {
+                let len = SendMessageW(text, EM_LINELENGTH, start as WPARAM, 0);
+                SendMessageW(text, EM_SETSEL, start as WPARAM, start + len);
+                SendMessageW(text, EM_SCROLLCARET, 0, 0);
+            }
+        }
+    }
+    error(hwnd, message);
+}
+
 fn set_path(hwnd: HWND, path: Option<PathBuf>) {
-    let title = match path.as_ref().and_then(|p| p.file_name()) {
-        Some(name) => format!("{} - rekey", name.display()),
-        None => "rekey".to_string(),
-    };
-    set_text(hwnd, &title);
     PATH.set(path);
+    show_title(hwnd);
+}
+
+/// The taskbar shows the title while the window is minimized, so the state comes first.
+fn show_title(hwnd: HWND) {
+    let state = match (is_recording(), is_playing()) {
+        (true, _) => "Recording - ",
+        (_, true) => "Playing - ",
+        _ => "",
+    };
+    let name = PATH.with_borrow(|p| p.as_ref()?.file_name().map(|name| name.display().to_string()));
+    let name = match (is_unsaved(hwnd), name) {
+        (true, name) => format!("*{} - ", name.as_deref().unwrap_or("Untitled")),
+        (false, Some(name)) => format!("{name} - "),
+        (false, None) => String::new(),
+    };
+    let title = format!("{state}{name}rekey");
+    if get_text(hwnd) != title {
+        set_text(hwnd, &title);
+    }
+}
+
+fn text_changed(hwnd: HWND) {
+    UNTOUCHED_RECORDING.set(false);
+    show_title(hwnd);
+    // "Saved" and the like are no longer true.
+    let (status, idle) = (control(hwnd, STATUS), idle_status());
+    if !is_recording() && !is_playing() && get_text(status) != idle {
+        set_text(status, &idle);
+    }
+}
+
+fn show_line(hwnd: HWND) {
+    // -1 asks for the line of the cursor.
+    let line = unsafe { SendMessageW(control(hwnd, TEXT), EM_LINEFROMCHAR, usize::MAX, 0) } + 1;
+    if SHOWN_LINE.replace(line) != line {
+        set_text(control(hwnd, LINE), &format!("Line {line}"));
+    }
 }
 
 fn show_state(hwnd: HWND, status: &str) {
     let (recording, playing) = (is_recording(), is_playing());
-    set_text(control(hwnd, RECORD), if recording { "Stop (F9)" } else { "Record (F9)" });
-    set_text(control(hwnd, PLAY), if playing { "Stop (F10)" } else { "Play (F10)" });
+    let (record_key, stop_key) = key_labels();
+    set_text(control(hwnd, RECORD), &format!("{} ({record_key})", if recording { "Stop" } else { "Record" }));
+    set_text(control(hwnd, PLAY), &format!("{} ({stop_key})", if playing { "Stop" } else { "Play" }));
     set_text(control(hwnd, STATUS), status);
+    show_title(hwnd);
     let idle = !recording && !playing;
     for (id, enabled) in [
         (RECORD, !playing),
         (PLAY, !recording),
         (OPEN, idle),
         (SAVE, idle),
+        (SAVE_AS, idle),
         (FPS, idle),
         (EXACT, idle),
         (RELATIVE, idle),
@@ -608,30 +827,45 @@ fn show_state(hwnd: HWND, status: &str) {
     }
 }
 
+fn focus_control(hwnd: HWND) {
+    let candidates = [LAST_FOCUS.get(), control(hwnd, TEXT), control(hwnd, RECORD), control(hwnd, PLAY)];
+    if let Some(target) = candidates.into_iter().find(|&c| unsafe { IsWindowEnabled(c) } != 0) {
+        unsafe { SetFocus(target) };
+    }
+}
+
+/// Brings the window back, ready to edit.
 fn restore(hwnd: HWND) {
+    LAST_FOCUS.set(null_mut());
     unsafe {
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
         }
         SetForegroundWindow(hwnd);
     }
+    focus_control(hwnd);
 }
 
 fn create_controls(hwnd: HWND) {
     let edit = WS_TABSTOP | ES_AUTOHSCROLL as u32;
     let editor = edit | WS_VSCROLL | WS_HSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32;
     let label = SS_CENTERIMAGE | SS_NOPREFIX;
-    let controls: [(i32, PCWSTR, PCWSTR, u32); 10] = [
-        (RECORD, w!("BUTTON"), w!("Record (F9)"), WS_TABSTOP),
-        (PLAY, w!("BUTTON"), w!("Play (F10)"), WS_TABSTOP),
+    let controls: [(i32, PCWSTR, PCWSTR, u32); 15] = [
+        (RECORD, w!("BUTTON"), w!(""), WS_TABSTOP),
+        (PLAY, w!("BUTTON"), w!(""), WS_TABSTOP),
         (OPEN, w!("BUTTON"), w!("&Open"), WS_TABSTOP),
         (SAVE, w!("BUTTON"), w!("&Save"), WS_TABSTOP),
-        (FPS_LABEL, w!("STATIC"), w!("Mouse moves/sec"), label),
+        (SAVE_AS, w!("BUTTON"), w!("Save &as"), WS_TABSTOP),
+        (HELP, w!("BUTTON"), w!("&Help"), WS_TABSTOP),
+        (SOUNDS, w!("BUTTON"), w!("So&unds"), WS_TABSTOP | BS_AUTOCHECKBOX as u32),
+        (OPTIONS_LABEL, w!("STATIC"), w!("Recording:"), label),
+        (FPS_LABEL, w!("STATIC"), w!("Mouse moves/sec"), label | SS_NOTIFY),
         (FPS, w!("EDIT"), w!("30"), edit | ES_NUMBER as u32),
         (EXACT, w!("BUTTON"), w!("E&xact timing"), WS_TABSTOP | BS_AUTOCHECKBOX as u32),
         (RELATIVE, w!("BUTTON"), w!("&Relative mouse (games)"), WS_TABSTOP | BS_AUTOCHECKBOX as u32),
         (TEXT, w!("EDIT"), w!(""), editor),
         (STATUS, w!("STATIC"), w!(""), label),
+        (LINE, w!("STATIC"), w!(""), label | SS_RIGHT),
     ];
     for (id, class, text, style) in controls {
         let border = if id == FPS || id == TEXT { WS_EX_CLIENTEDGE } else { 0 };
@@ -643,8 +877,59 @@ fn create_controls(hwnd: HWND) {
     unsafe {
         SendMessageW(control(hwnd, TEXT), EM_SETLIMITTEXT, 0x7FFF_FFFE, 0);
         SendMessageW(control(hwnd, FPS), EM_SETLIMITTEXT, 4, 0);
+        SendMessageW(control(hwnd, SOUNDS), BM_SETCHECK, BST_CHECKED as WPARAM, 0);
     }
-    show_state(hwnd, IDLE);
+    add_tooltips(hwnd);
+    show_state(hwnd, &idle_status());
+}
+
+fn add_tooltips(hwnd: HWND) {
+    let moves = "How many mouse moves a recording keeps. Fewer make a shorter script, more a smoother path.";
+    let tips = [
+        (FPS_LABEL, moves),
+        (FPS, moves),
+        (
+            EXACT,
+            "Records every event with its exact timing, without cleaning up. For drawing, or when every millisecond counts.",
+        ),
+        (RELATIVE, "Records how far the mouse moves, not where it is. For games that lock the cursor."),
+        (
+            SOUNDS,
+            "A high tone when recording or playing starts, a low one when it ends, and two low ones if a key can't be used now.",
+        ),
+    ];
+    unsafe {
+        let style = WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX;
+        let tooltip = CreateWindowExW(
+            WS_EX_TOPMOST,
+            TOOLTIPS_CLASSW,
+            null(),
+            style,
+            0,
+            0,
+            0,
+            0,
+            hwnd,
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        // A width also turns on line breaks.
+        SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, 0, (320 * GetDpiForWindow(hwnd) as i32 / 96) as LPARAM);
+        SendMessageW(tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP as WPARAM, 15_000);
+        for (id, text) in tips {
+            let mut text = wide(text);
+            let tool = TTTOOLINFOW {
+                cbSize: size_of::<TTTOOLINFOW>() as u32,
+                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                hwnd,
+                uId: control(hwnd, id) as usize,
+                lpszText: text.as_mut_ptr(),
+                ..std::mem::zeroed()
+            };
+            SendMessageW(tooltip, TTM_ADDTOOLW, 0, &raw const tool as LPARAM);
+        }
+    }
 }
 
 fn layout(hwnd: HWND) {
@@ -658,12 +943,17 @@ fn layout(hwnd: HWND) {
             (PLAY, 118, 12, 100, 30),
             (OPEN, 236, 12, 70, 30),
             (SAVE, 312, 12, 70, 30),
-            (FPS_LABEL, 12, 50, 100, 24),
-            (FPS, 114, 50, 40, 24),
-            (EXACT, 172, 50, 110, 24),
-            (RELATIVE, 290, 50, 190, 24),
+            (SAVE_AS, 388, 12, 70, 30),
+            (HELP, 476, 12, 56, 30),
+            (SOUNDS, 546, 12, 66, 30),
+            (OPTIONS_LABEL, 12, 50, 62, 24),
+            (FPS_LABEL, 78, 50, 100, 24),
+            (FPS, 180, 50, 40, 24),
+            (EXACT, 238, 50, 110, 24),
+            (RELATIVE, 356, 50, 190, 24),
             (TEXT, 12, 84, w - 24, h - 120),
-            (STATUS, 12, h - 30, w - 24, 24),
+            (STATUS, 12, h - 30, w - 124, 24),
+            (LINE, w - 102, h - 30, 90, 24),
         ] {
             let s = |v: i32| v * dpi / 96;
             MoveWindow(control(hwnd, id), s(x), s(y), s(width), s(height), 1);

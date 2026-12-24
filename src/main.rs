@@ -3,6 +3,8 @@
 mod expr;
 #[cfg(windows)]
 mod input;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod options;
 mod player;
 mod recorder;
 mod script;

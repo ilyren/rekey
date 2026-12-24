@@ -14,8 +14,8 @@ user32 = ctypes.windll.user32
 user32.SetProcessDPIAware()
 
 
-def play(commands, script=None, timeout=20):
-    args = [sys.argv[1], "--play"]
+def play(commands, script=None, timeout=20, options=()):
+    args = [sys.argv[1], "--play", *options]
     if script is not None:
         path = Path(tempfile.mkdtemp()) / "test.rekey"
         path.write_text(script, encoding="utf-8")
@@ -102,10 +102,12 @@ try:
         time.sleep(0.1)
     time.sleep(1)
     check(play("move 1 1\n"), 1, (60, 60), "without F10")
+    check(play("move 65 65\n", options=["--stop-key", "f8"]), 0, (65, 65))
 finally:
     window.kill()
     window.wait()
 check(play("move 70 70\n"), 0, (70, 70))
+check(play("", options=["--stop-key", "q"]), 1, error="--stop-key needs a function key")
 check(play("jump\n"), 1, error="Input line 1: can't understand 'jump'")
 check(play("", "wait 1 +"), 1, error="Line 1: expected a value")
 print("ok")

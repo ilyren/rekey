@@ -17,11 +17,21 @@
 
 ## The window
 
-- **Record (F9)** starts and stops recording. The result replaces the text in the window. Ctrl+Z brings the old text back.
+- **Record (F9)** starts and stops recording. The result replaces the text in the window. If you have unsaved changes, rekey asks whether to save them first. Ctrl+Z brings the old text back, but only until the next edit.
 - **Play (F10)** plays the script in the window. F10 stops it again.
-- **Open** and **Save** work with `.rekey` files. These are plain UTF-8 text, so any editor can change them.
+- **Open** and **Save** work with `.rekey` files. These are plain UTF-8 text, so any editor can change them. **Save as** saves under another name.
+- **Help** opens this page in the browser.
+- **Sounds** plays a high tone when recording or playing starts and a low one when it ends. Two low tones mean that nothing happened: F9 while a script plays, F10 while recording, or F10 without a script.
 
-F9 and F10 work from any window. rekey minimizes while it records or plays. When a script ends or is stopped, all keys it still held are released.
+Ctrl+O, Ctrl+S, Ctrl+Shift+S and F1 do the same as Open, Save, Save as and Help.
+
+F9 and F10 work from any window. rekey minimizes while it records or plays, and the taskbar shows which. After a recording it comes back. After playing it comes back only if you started the script from its window, or if a line has an error, which is then selected. When a script ends or is stopped, all keys it still held are released.
+
+### Other keys than F9 and F10
+
+If another program needs these keys, choose others when you start rekey: `rekey.exe --record-key f7 --stop-key f8`. To always use them, make a shortcut to `rekey.exe` and add the options at the end of its Target. Both can be `f1` to `f24`, except `f12`, and they have to be different. With `--play` the options work the same. Wherever this page says F9 and F10, your keys apply.
+
+### Opening files
 
 `rekey.exe file.rekey` opens a script without playing it. To open scripts with a double click, choose rekey under "Open with" in Windows.
 
@@ -376,7 +386,7 @@ end
 | Kind | Names |
 |---|---|
 | Letters, digits | `a` to `z`, `0` to `9` |
-| Function keys | `f1` to `f24`. F9 and F10 control rekey, so they can't be hotkeys or remapped |
+| Function keys | `f1` to `f24`. F9 and F10 control rekey, or [the keys you chose](#other-keys-than-f9-and-f10), so they can't be hotkeys or remapped |
 | Modifiers | `ctrl` `shift` `alt` `win` are the left ones, `rctrl` `rshift` `ralt` `rwin` the right ones |
 | Editing | `enter` `esc` `space` `tab` `backspace` `delete` `insert` `menu` |
 | Moving | `left` `right` `up` `down` `home` `end` `pageup` `pagedown` |
@@ -436,6 +446,6 @@ Errors name the line they are in. Unknown commands, keys and functions, missing 
 
 ## Limits
 
-- Nothing plays without F10, because it has to be able to stop every script. Only one rekey can have it, so `--play` refuses to start while another rekey is open.
+- Nothing plays without F10, because it has to be able to stop every script. Only one rekey can have it, so `--play` refuses to start while another rekey is open, unless you give it another `--stop-key`.
 - To control a program that runs as administrator, run rekey as administrator too.
 - If hotkeys stop working after locking the PC with Win+L, tap the Win key once.
