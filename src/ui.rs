@@ -4,7 +4,7 @@ use crate::input;
 use crate::player::Player;
 use crate::recorder::Recorder;
 use crate::script::{self, EXT};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::io::Error;
 use std::os::windows::ffi::OsStringExt;
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_NOPREFIX, SS_RIGHT};
+use windows_sys::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
@@ -32,7 +32,8 @@ const SAVE: i32 = 13;
 const FPS_LABEL: i32 = 14;
 const FPS: i32 = 15;
 const TEXT: i32 = 16;
-const STATUS: i32 = 17;
+const EXACT: i32 = 17;
+const STATUS: i32 = 18;
 
 const WM_PLAY_DONE: u32 = WM_APP;
 const IDLE: &str = "Ready. F9 records, F10 plays, from any window.";
@@ -185,7 +186,7 @@ fn toggle_record(hwnd: HWND) {
     }
     if let Some(recording) = RECORDING.take() {
         recording.hooks.iter().for_each(|&hook| _ = unsafe { UnhookWindowsHookEx(hook) });
-        let text = recording.recorder.finish();
+        let text = recording.recorder.finish(is_checked(hwnd, EXACT));
         if text.is_empty() {
             show_state(hwnd, "Nothing was recorded.");
         } else {
@@ -256,6 +257,45 @@ fn with_recorder(f: impl FnOnce(&mut Recorder, u64)) {
     });
 }
 
+/// The character a key press types in the focused window.
+fn typed_char(r: &Recorder, info: &KBDLLHOOKSTRUCT) -> Option<char> {
+    thread_local! { static AFTER_DEAD_KEY: Cell<bool> = const { Cell::new(false) } }
+    const DONT_CHANGE_KEYBOARD_STATE: u32 = 4;
+    let held = |vk: u16| r.is_held(vk) || r.is_held(vk | EXT);
+    let (ctrl, alt) = (held(VK_LCONTROL) || held(VK_RCONTROL), held(VK_LMENU) || held(VK_RMENU));
+    // AltGr arrives as left Ctrl plus right Alt.
+    let altgr = r.is_held(VK_LCONTROL) && r.is_held(VK_RMENU | EXT);
+    if held(VK_LWIN) || held(VK_RWIN) || ((ctrl || alt) && !altgr) {
+        return None;
+    }
+    let mut state = [0u8; 256];
+    let mut buffer = [0u16; 8];
+    let len = unsafe {
+        for (vk, down) in [(VK_SHIFT, held(VK_LSHIFT) || held(VK_RSHIFT)), (VK_CONTROL, altgr), (VK_MENU, altgr)] {
+            state[vk as usize] = if down { 0x80 } else { 0 };
+        }
+        state[VK_CAPITAL as usize] = GetKeyState(VK_CAPITAL.into()) as u8 & 1;
+        let layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), null_mut()));
+        ToUnicodeEx(
+            info.vkCode,
+            info.scanCode,
+            state.as_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len() as i32,
+            DONT_CHANGE_KEYBOARD_STATE,
+            layout,
+        )
+    };
+    if len == 0 {
+        return None;
+    }
+    // A dead key changes the next letter, so both have to be played as real keys.
+    if AFTER_DEAD_KEY.replace(len < 0) || len != 1 {
+        return None;
+    }
+    char::from_u32(buffer[0].into()).filter(|c| !c.is_control())
+}
+
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         if code == HC_ACTION as i32 {
@@ -263,7 +303,11 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             let vk = info.vkCode as u16;
             if vk != VK_F9 && vk != VK_F10 {
                 let key = if info.flags & LLKHF_EXTENDED != 0 { vk | EXT } else { vk };
-                with_recorder(|r, t| r.key(t, key, info.flags & LLKHF_UP == 0));
+                let down = info.flags & LLKHF_UP == 0;
+                with_recorder(|r, t| {
+                    let typed = if down { typed_char(r, info) } else { None };
+                    r.key(t, key, down, typed);
+                });
             }
         }
         CallNextHookEx(null_mut(), code, wparam, lparam)
@@ -372,7 +416,8 @@ fn show_state(hwnd: HWND, status: &str) {
     set_text(control(hwnd, PLAY), if playing { "Stop (F10)" } else { "Play (F10)" });
     set_text(control(hwnd, STATUS), status);
     let idle = !recording && !playing;
-    for (id, enabled) in [(RECORD, !playing), (PLAY, !recording), (OPEN, idle), (SAVE, idle), (FPS, idle), (TEXT, idle)]
+    for (id, enabled) in
+        [(RECORD, !playing), (PLAY, !recording), (OPEN, idle), (SAVE, idle), (FPS, idle), (EXACT, idle), (TEXT, idle)]
     {
         unsafe { EnableWindow(control(hwnd, id), enabled.into()) };
     }
@@ -391,13 +436,14 @@ fn create_controls(hwnd: HWND) {
     let edit = WS_TABSTOP | ES_AUTOHSCROLL as u32;
     let editor = edit | WS_VSCROLL | WS_HSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32;
     let label = SS_CENTERIMAGE | SS_NOPREFIX;
-    let controls: [(i32, PCWSTR, PCWSTR, u32); 8] = [
+    let controls: [(i32, PCWSTR, PCWSTR, u32); 9] = [
         (RECORD, w!("BUTTON"), w!("Record (F9)"), WS_TABSTOP),
         (PLAY, w!("BUTTON"), w!("Play (F10)"), WS_TABSTOP),
         (OPEN, w!("BUTTON"), w!("&Open"), WS_TABSTOP),
         (SAVE, w!("BUTTON"), w!("&Save"), WS_TABSTOP),
-        (FPS_LABEL, w!("STATIC"), w!("Mouse moves/sec"), label | SS_RIGHT),
+        (FPS_LABEL, w!("STATIC"), w!("Mouse moves/sec"), label),
         (FPS, w!("EDIT"), w!("30"), edit | ES_NUMBER as u32),
+        (EXACT, w!("BUTTON"), w!("E&xact timing"), WS_TABSTOP | BS_AUTOCHECKBOX as u32),
         (TEXT, w!("EDIT"), w!(""), editor),
         (STATUS, w!("STATIC"), w!(""), label),
     ];
@@ -426,9 +472,10 @@ fn layout(hwnd: HWND) {
             (PLAY, 118, 12, 100, 30),
             (OPEN, 236, 12, 70, 30),
             (SAVE, 312, 12, 70, 30),
-            (FPS_LABEL, w - 162, 12, 104, 30),
-            (FPS, w - 52, 15, 40, 24),
-            (TEXT, 12, 54, w - 24, h - 90),
+            (FPS_LABEL, 12, 50, 100, 24),
+            (FPS, 114, 50, 40, 24),
+            (EXACT, 172, 50, 110, 24),
+            (TEXT, 12, 84, w - 24, h - 120),
             (STATUS, 12, h - 30, w - 24, 24),
         ] {
             let s = |v: i32| v * dpi / 96;
@@ -466,6 +513,10 @@ fn set_fonts(hwnd: HWND) {
         }
         old.iter().for_each(|&font| _ = DeleteObject(font as HGDIOBJ));
     }
+}
+
+fn is_checked(hwnd: HWND, id: i32) -> bool {
+    unsafe { SendMessageW(control(hwnd, id), BM_GETCHECK, 0, 0) == BST_CHECKED as LRESULT }
 }
 
 fn control(hwnd: HWND, id: i32) -> HWND {
