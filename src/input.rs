@@ -10,6 +10,7 @@ pub fn send(action: Action) -> Result<(), String> {
         Action::Key(key, down) => send_inputs(&[key_input(key, down)]),
         Action::Move(x, y) => send_inputs(&[move_input(x, y)]),
         Action::Scroll(delta) => send_inputs(&[mouse(0, 0, delta as u32, MOUSEEVENTF_WHEEL)]),
+        Action::HScroll(delta) => send_inputs(&[mouse(0, 0, delta as u32, MOUSEEVENTF_HWHEEL)]),
         Action::Type(text) => {
             let inputs: Vec<INPUT> = text
                 .encode_utf16()

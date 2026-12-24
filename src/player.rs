@@ -11,6 +11,7 @@ pub enum Action<'a> {
     Move(i32, i32),
     /// Wheel delta, 120 per notch.
     Scroll(i32),
+    HScroll(i32),
     Type(&'a str),
 }
 
@@ -49,6 +50,7 @@ impl<'a> Player<'a> {
                 Cmd::Down(key) => self.key(*key, true)?,
                 Cmd::Up(key) => self.key(*key, false)?,
                 Cmd::Scroll(delta) => (self.send)(Action::Scroll(*delta))?,
+                Cmd::HScroll(delta) => (self.send)(Action::HScroll(*delta))?,
                 Cmd::Type(text) => (self.send)(Action::Type(text))?,
                 Cmd::Wait(ms) => self.wait(*ms),
                 Cmd::Repeat(count, body) => {

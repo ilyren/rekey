@@ -287,7 +287,8 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 WM_MBUTTONUP => r.mouse_button(t, x, y, VK_MBUTTON, false),
                 WM_XBUTTONDOWN => r.mouse_button(t, x, y, xbutton, true),
                 WM_XBUTTONUP => r.mouse_button(t, x, y, xbutton, false),
-                WM_MOUSEWHEEL => r.scroll(t, x, y, data as i16),
+                WM_MOUSEWHEEL => r.scroll(t, x, y, data as i16, false),
+                WM_MOUSEHWHEEL => r.scroll(t, x, y, data as i16, true),
                 _ => {}
             });
         }

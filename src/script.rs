@@ -16,6 +16,8 @@ pub enum Cmd {
     Up(Key),
     /// Wheel delta, 120 per notch.
     Scroll(i32),
+    /// The same, sideways. Positive is right.
+    HScroll(i32),
     Type(String),
     Wait(u32),
     /// `None` repeats until stopped.
@@ -85,6 +87,7 @@ pub fn parse(text: &str) -> Result<Vec<Cmd>, String> {
                 }
                 ("type", _) => cmds.push(Cmd::Type(rest.to_string())),
                 ("scroll", [n]) => cmds.push(Cmd::Scroll((number::<f64>(n)? * 120.0).round() as i32)),
+                ("hscroll", [n]) => cmds.push(Cmd::HScroll((number::<f64>(n)? * 120.0).round() as i32)),
                 ("wait", [ms]) => cmds.push(Cmd::Wait(number(ms)?)),
                 ("repeat", []) => outer.push((i + 1, None, std::mem::take(&mut cmds))),
                 ("repeat", [n]) => outer.push((i + 1, Some(number(n)?), std::mem::take(&mut cmds))),

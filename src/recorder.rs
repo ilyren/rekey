@@ -42,9 +42,10 @@ impl Recorder {
         self.key(t, button, down);
     }
 
-    pub fn scroll(&mut self, t: u64, x: i32, y: i32, delta: i16) {
+    pub fn scroll(&mut self, t: u64, x: i32, y: i32, delta: i16, sideways: bool) {
         self.move_to(t, x, y);
-        self.push(t, &format!("scroll {}", f64::from(delta) / 120.0));
+        let name = if sideways { "hscroll" } else { "scroll" };
+        self.push(t, &format!("{name} {}", f64::from(delta) / 120.0));
     }
 
     pub fn key(&mut self, t: u64, key: Key, down: bool) {
@@ -115,6 +116,14 @@ mod tests {
         r.mouse_move(50, 5, 5);
         r.mouse_move(1000, 9, 9);
         assert_eq!(r.finish(), "move 0 0\nwait 50\nmove 5 5\nwait 950\nmove 9 9\n");
+    }
+
+    #[test]
+    fn records_both_scroll_directions() {
+        let mut r = Recorder::new(10);
+        r.scroll(0, 1, 1, -120, false);
+        r.scroll(0, 1, 1, 60, true);
+        assert_eq!(r.finish(), "move 1 1\nscroll -1\nhscroll 0.5\n");
     }
 
     #[test]
