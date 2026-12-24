@@ -12,7 +12,7 @@ mod ui;
 
 #[cfg(windows)]
 fn main() {
-    ui::run();
+    std::process::exit(ui::run());
 }
 
 // The tests that don't touch Windows run anywhere.

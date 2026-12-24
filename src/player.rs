@@ -1,10 +1,11 @@
 //! Runs a parsed script. Knows nothing about Windows, so it can be tested anywhere.
 
 use crate::expr::{Expr, Value, Vars};
-use crate::script::{Cmd, Key, Script, is_modifier};
-use std::collections::HashSet;
+use crate::script::{Block, Cmd, Key, Parser, Script, is_modifier};
+use std::collections::{HashSet, VecDeque};
+use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -23,7 +24,33 @@ pub enum Action<'a> {
 pub enum Event {
     /// Run the hotkey with this index.
     Hotkey(usize),
+    /// Run these commands, sent by another program.
+    Input(Block),
     Error(String),
+}
+
+/// Passes on commands from another program until the input ends. Blocks are sent once they are complete.
+pub fn read_input(input: impl BufRead, events: Sender<Event>) {
+    let mut parser = Parser::default();
+    for line in input.lines() {
+        let block = line.map_err(|e| e.to_string()).and_then(|line| {
+            parser.feed(&line)?;
+            parser.take_ready()
+        });
+        let event = match block {
+            Ok(None) => continue,
+            Ok(Some(block)) => Event::Input(block),
+            Err(e) => Event::Error(format!("Input line {}: {e}", parser.line)),
+        };
+        let failed = matches!(event, Event::Error(_));
+        // Sending fails when the script has ended, so nobody is listening.
+        if events.send(event).is_err() || failed {
+            return;
+        }
+    }
+    if let Err(e) = parser.finish() {
+        let _ = events.send(Event::Error(format!("Input: {e}")));
+    }
 }
 
 /// How long `press` holds a key. Games that poll input miss zero-length presses.
@@ -46,6 +73,9 @@ pub struct Player<'a> {
     events: &'a Receiver<Event>,
     /// Hotkeys that are running. Pressing one again does nothing until it is done.
     running: HashSet<usize>,
+    /// Commands from another program, waiting for the ones before them to finish.
+    inputs: VecDeque<Block>,
+    running_input: bool,
     stop: &'a AtomicBool,
     send: &'a mut dyn FnMut(Action) -> Result<(), String>,
     cursor: fn() -> (i32, i32),
@@ -70,6 +100,8 @@ impl<'a> Player<'a> {
             script,
             events,
             running: HashSet::new(),
+            inputs: VecDeque::new(),
+            running_input: false,
             stop,
             send,
             cursor,
@@ -81,8 +113,10 @@ impl<'a> Player<'a> {
     }
 
     pub fn play(&mut self) -> Result<(), String> {
-        let result =
-            self.run(&self.script.main).and_then(|_| self.listen()).map_err(|e| format!("Line {}: {e}", self.line));
+        let result = self.run(&self.script.main).and_then(|_| self.listen()).map_err(|e| match self.line {
+            0 => e,
+            line => format!("Line {line}: {e}"),
+        });
         // Never leave keys stuck down, even if the script was stopped halfway.
         let held = std::mem::take(&mut self.held);
         let released = held.iter().rev().try_for_each(|&key| (self.send)(Action::Key(key, false)));
@@ -110,7 +144,11 @@ impl<'a> Player<'a> {
 
     fn handle(&mut self, event: Event) -> Result<(), String> {
         match event {
-            Event::Error(e) => Err(e),
+            Event::Error(e) => {
+                // Not caused by a line of the script.
+                self.line = 0;
+                Err(e)
+            }
             Event::Hotkey(i) if self.running.insert(i) => {
                 let script = self.script;
                 let hotkey = &script.hotkeys[i];
@@ -120,6 +158,18 @@ impl<'a> Player<'a> {
                 Ok(())
             }
             Event::Hotkey(_) => Ok(()),
+            Event::Input(block) => {
+                self.inputs.push_back(block);
+                if self.running_input {
+                    return Ok(());
+                }
+                self.running_input = true;
+                while let Some(block) = self.inputs.pop_front() {
+                    self.interrupt(&block).map_err(|e| format!("(of the input) {e}"))?;
+                }
+                self.running_input = false;
+                Ok(())
+            }
         }
     }
 
@@ -411,6 +461,33 @@ mod tests {
             play_with(text, vec![Event::Hotkey(0), Event::Hotkey(0)]).unwrap(),
             ["Key(232, true)", "Key(232, false)", "Key(162, false)", "Type(\"a\")", "Type(\"b\")"]
         );
+    }
+
+    /// Runs a script with input that arrived before it started.
+    fn play_input(text: &str, input: &str) -> Result<Vec<String>, String> {
+        let (sender, receiver) = channel();
+        read_input(input.as_bytes(), sender);
+        play_with(text, receiver.iter().collect())
+    }
+
+    #[test]
+    fn input_sets_variables_and_runs_commands_in_order() {
+        let text = "x = 0\nwhile x == 0\nend\ntype got {x}";
+        assert_eq!(play_input(text, "x = 3\n").unwrap(), ["Type(\"got 3\")"]);
+        let input = "repeat 2\r\ntype a\r\nwait 1\r\nend\r\ntype b\r\n";
+        assert_eq!(play_input("", input).unwrap(), ["Type(\"a\")", "Type(\"a\")", "Type(\"b\")"]);
+    }
+
+    #[test]
+    fn bad_input_stops_the_script() {
+        for (input, error) in [
+            ("type a\nfoo\ntype b", "Input line 2: can't understand 'foo'"),
+            ("on x\nend", "Input line 2: 'on' and 'remap' only work in the script itself"),
+            ("repeat 2", "Input: Line 1: this block has no 'end'"),
+            ("wait y", "Line 1: (of the input) unknown variable 'y'"),
+        ] {
+            assert_eq!(play_input("", input).unwrap_err(), error);
+        }
     }
 
     #[test]

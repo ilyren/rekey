@@ -1,13 +1,13 @@
 //! The window, the global hotkeys and the recording hooks.
 
 use crate::input;
-use crate::player::{Action, Event, Player};
+use crate::player::{self, Action, Event, Player};
 use crate::recorder::Recorder;
 use crate::script::{self, EXT, Key};
 use crate::triggers::{Reaction, Triggers};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
-use std::io::Error;
+use std::io::{Error, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -42,6 +42,9 @@ const STATUS: i32 = 19;
 const WM_PLAY_DONE: u32 = WM_APP;
 const IDLE: &str = "Ready. F9 records, F10 plays, from any window.";
 
+/// Set by `--play`: play right away, take commands from stdin, print errors, and quit when done.
+static AUTO: AtomicBool = AtomicBool::new(false);
+static FAILED: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
 
 struct Recording {
@@ -64,7 +67,16 @@ thread_local! {
     static PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
-pub fn run() {
+/// Returns the exit code.
+pub fn run() -> i32 {
+    let mut path = None;
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--play" {
+            AUTO.store(true, Ordering::Relaxed);
+        } else {
+            path = Some(PathBuf::from(arg));
+        }
+    }
     unsafe {
         let icc =
             INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_STANDARD_CLASSES };
@@ -96,16 +108,26 @@ pub fn run() {
         );
         if hwnd.is_null() {
             error(hwnd, &format!("Can't create the window: {}", Error::last_os_error()));
-            return;
+            return 1;
         }
-        ShowWindow(hwnd, SW_SHOWNORMAL);
+        ShowWindow(hwnd, if is_auto() { SW_SHOWMINNOACTIVE } else { SW_SHOWNORMAL });
         for (id, key, name) in [(RECORD, VK_F9, "F9"), (PLAY, VK_F10, "F10")] {
             if RegisterHotKey(hwnd, id, MOD_NOREPEAT, key.into()) == 0 {
-                error(hwnd, &format!("The {name} hotkey won't work: {}", Error::last_os_error()));
+                let message = format!("The {name} hotkey won't work: {}", Error::last_os_error());
+                // Another open rekey window has the hotkeys. That is no reason to fail.
+                if is_auto() { print_error(&message) } else { error(hwnd, &message) }
             }
         }
-        if let Some(path) = std::env::args_os().nth(1) {
-            load(hwnd, path.into());
+        if let Some(path) = path {
+            load(hwnd, path);
+        }
+        if is_auto() {
+            if !FAILED.load(Ordering::Relaxed) {
+                toggle_play(hwnd);
+            }
+            if !is_playing() {
+                return 1;
+            }
         }
 
         let mut msg: MSG = std::mem::zeroed();
@@ -126,6 +148,11 @@ pub fn run() {
     if let Some(thread) = PLAYING.take() {
         let _ = thread.join();
     }
+    (is_auto() && FAILED.load(Ordering::Relaxed)).into()
+}
+
+fn is_auto() -> bool {
+    AUTO.load(Ordering::Relaxed)
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -158,9 +185,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 stop_listening();
                 let result = PLAYING.take().map(|thread| thread.join());
                 show_state(hwnd, IDLE);
-                restore(hwnd);
+                if !is_auto() {
+                    restore(hwnd);
+                }
                 if let Some(Ok(Err(e))) = result {
                     error(hwnd, &e);
+                }
+                if is_auto() {
+                    PostQuitMessage(0);
                 }
             }
             WM_CLOSE => {
@@ -199,7 +231,7 @@ fn is_playing() -> bool {
 }
 
 fn toggle_record(hwnd: HWND) {
-    if is_playing() {
+    if is_playing() || is_auto() {
         return;
     }
     if let Some(recording) = RECORDING.take() {
@@ -276,6 +308,10 @@ fn toggle_play(hwnd: HWND) {
         Err(e) => return error(hwnd, &e),
     };
     let (sender, events) = channel();
+    if is_auto() {
+        let sender = sender.clone();
+        thread::spawn(move || player::read_input(std::io::stdin().lock(), sender));
+    }
     let triggers = Triggers::new(&script);
     if !triggers.is_empty() {
         match hook_input(triggers.use_mouse()) {
@@ -284,7 +320,9 @@ fn toggle_play(hwnd: HWND) {
         }
     }
     STOP.store(false, Ordering::Relaxed);
-    unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+    if !is_auto() {
+        unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+    }
     let window = hwnd as usize;
     PLAYING.set(Some(thread::spawn(move || {
         // Give the window underneath time to take focus after ours minimizes.
@@ -516,7 +554,16 @@ fn can_discard(hwnd: HWND) -> bool {
     }
 }
 
+fn print_error(message: &str) {
+    // Fails if nobody reads our stderr, and then there is nowhere left to report it.
+    let _ = writeln!(std::io::stderr(), "{message}");
+}
+
 fn error(hwnd: HWND, message: &str) {
+    FAILED.store(true, Ordering::Relaxed);
+    if is_auto() {
+        return print_error(message);
+    }
     unsafe { MessageBoxW(hwnd, wide(message).as_ptr(), w!("rekey"), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
 }
 

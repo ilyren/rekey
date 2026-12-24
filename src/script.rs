@@ -190,6 +190,23 @@ impl Parser {
         }
     }
 
+    /// The commands so far, unless a block is still open. For running input as it comes in.
+    pub fn take_ready(&mut self) -> Result<Option<Block>, String> {
+        if !self.hotkeys.is_empty() || !self.remaps.is_empty() {
+            return Err("'on' and 'remap' only work in the script itself".into());
+        }
+        let ready = self.outer.is_empty() && !self.cmds.is_empty();
+        Ok(ready.then(|| take(&mut self.cmds)))
+    }
+
+    /// Fails if a block is still open.
+    pub fn finish(mut self) -> Result<Script, String> {
+        match self.outer.pop() {
+            Some(open) => Err(format!("Line {}: this block has no 'end'", open.line)),
+            None => Ok(Script { main: self.cmds, hotkeys: self.hotkeys, remaps: self.remaps }),
+        }
+    }
+
     fn push(&mut self, cmd: Cmd) -> Result<(), String> {
         self.cmds.push((self.line, cmd));
         Ok(())
@@ -273,10 +290,7 @@ pub fn parse(text: &str) -> Result<Script, String> {
     for line in text.lines() {
         parser.feed(line).map_err(|e| format!("Line {}: {e}", parser.line))?;
     }
-    match parser.outer.pop() {
-        Some(open) => Err(format!("Line {}: this block has no 'end'", open.line)),
-        None => Ok(Script { main: parser.cmds, hotkeys: parser.hotkeys, remaps: parser.remaps }),
-    }
+    parser.finish()
 }
 
 #[cfg(test)]
