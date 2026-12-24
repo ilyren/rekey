@@ -311,8 +311,8 @@ impl Recorder {
         // Shift and AltGr are part of the characters: key, down, up.
         let mut modifiers: Vec<(Key, usize, Option<usize>)> = Vec::new();
         let (start, mut last, mut end, mut last_char) = (self.events[i].0, self.events[i].0, 0, i);
-        for j in i..self.events.len() {
-            if used[j] || taken.contains(&j) {
+        for j in (i..self.events.len()).filter(|&j| !used[j]) {
+            if taken.contains(&j) {
                 continue;
             }
             let (t, event) = self.events[j];

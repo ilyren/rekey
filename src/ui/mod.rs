@@ -47,7 +47,35 @@ pub fn run() -> i32 {
         }
     };
     keys::CONTROL_KEYS.get_or_init(|| options.keys);
-    let (record_key, stop_key) = key_labels();
+    let hwnd = match create_window() {
+        Ok(hwnd) => hwnd,
+        Err(e) => {
+            error(null_mut(), &e);
+            return 1;
+        }
+    };
+    unsafe { ShowWindow(hwnd, if is_auto() { SW_SHOWMINNOACTIVE } else { SW_SHOWNORMAL }) };
+    // With --play there is nothing to record, and playing takes the stop key itself.
+    if !is_auto() {
+        take_control_keys(hwnd);
+    }
+    if let Some(path) = options.path {
+        load(hwnd, path);
+    }
+    if is_auto() {
+        if !FAILED.load(Ordering::Relaxed) {
+            toggle_play(hwnd);
+        }
+        if !is_playing() {
+            return 1;
+        }
+    }
+    handle_messages(hwnd);
+    session::quit();
+    (is_auto() && FAILED.load(Ordering::Relaxed)).into()
+}
+
+fn create_window() -> Result<HWND, String> {
     unsafe {
         let icc = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -82,42 +110,37 @@ pub fn run() -> i32 {
             null(),
         );
         if hwnd.is_null() {
-            error(hwnd, &format!("Can't create the window: {}", Error::last_os_error()));
-            return 1;
+            return Err(format!("Can't create the window: {}", Error::last_os_error()));
         }
-        ShowWindow(hwnd, if is_auto() { SW_SHOWMINNOACTIVE } else { SW_SHOWNORMAL });
-        // With --play there is nothing to record, and playing takes the stop key itself.
-        if !is_auto() {
-            let can_record = session::take_record_key(hwnd);
-            match (can_record, session::take_stop_key(hwnd)) {
-                (true, Ok(())) => {}
-                (true, Err(e)) => error(hwnd, &e),
-                (false, Ok(())) => error(
-                    hwnd,
-                    &format!(
-                        "{record_key} won't work, because another program uses it. Close that program and open rekey again, or use the Record button."
-                    ),
-                ),
-                (false, Err(_)) => error(
-                    hwnd,
-                    &format!(
-                        "{record_key} and {stop_key} are already in use, most likely by another rekey. Close it, then open this one again."
-                    ),
-                ),
-            }
-        }
-        if let Some(path) = options.path {
-            load(hwnd, path);
-        }
-        if is_auto() {
-            if !FAILED.load(Ordering::Relaxed) {
-                toggle_play(hwnd);
-            }
-            if !is_playing() {
-                return 1;
-            }
-        }
+        Ok(hwnd)
+    }
+}
 
+/// Without them the window still works, so a key that is taken is only reported.
+fn take_control_keys(hwnd: HWND) {
+    let (record_key, stop_key) = key_labels();
+    let can_record = session::take_record_key(hwnd);
+    match (can_record, session::take_stop_key(hwnd)) {
+        (true, Ok(())) => {}
+        (true, Err(e)) => error(hwnd, &e),
+        (false, Ok(())) => error(
+            hwnd,
+            &format!(
+                "{record_key} won't work, because another program uses it. Close that program and open rekey again, or use the Record button."
+            ),
+        ),
+        (false, Err(_)) => error(
+            hwnd,
+            &format!(
+                "{record_key} and {stop_key} are already in use, most likely by another rekey. Close it, then open this one again."
+            ),
+        ),
+    }
+}
+
+/// Returns when the window has closed.
+fn handle_messages(hwnd: HWND) {
+    unsafe {
         let shortcut = |modifiers, key: u16, id: i32| ACCEL { fVirt: FVIRTKEY | modifiers, key, cmd: id as u16 };
         let shortcuts = [
             shortcut(FCONTROL, VK_O, OPEN),
@@ -140,8 +163,6 @@ pub fn run() -> i32 {
             show_line(hwnd);
         }
     }
-    session::quit();
-    (is_auto() && FAILED.load(Ordering::Relaxed)).into()
 }
 
 /// The names of the record and stop keys, as the window shows them.
