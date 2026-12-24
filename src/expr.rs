@@ -7,6 +7,12 @@ use std::hash::BuildHasher;
 
 pub type Vars = HashMap<String, Value>;
 
+/// Where expressions get what is not written in them.
+pub trait Context {
+    fn var(&self, name: &str) -> Option<Value>;
+    fn call(&mut self, function: &str, args: Vec<Value>) -> Result<Value, String>;
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Num(f64),
@@ -42,6 +48,8 @@ impl Value {
 pub enum Expr {
     Value(Value),
     Var(String),
+    /// Function name and arguments.
+    Call(String, Vec<Expr>),
     Neg(Box<Expr>),
     Not(Box<Expr>),
     Op(&'static str, Box<Expr>, Box<Expr>),
@@ -56,7 +64,7 @@ enum Token<'a> {
     Symbol(&'static str),
 }
 
-const SYMBOLS: [&str; 14] = ["..", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%", "(", ")"];
+const SYMBOLS: [&str; 15] = ["..", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%", "(", ")", ","];
 
 /// Operators from loosest to tightest.
 const LEVELS: [&[&str]; 6] =
@@ -127,6 +135,22 @@ impl Tokens<'_> {
         Ok(left)
     }
 
+    /// What a function is called with, after the "(".
+    fn args(&mut self) -> Result<Vec<Expr>, String> {
+        let mut args = Vec::new();
+        if self.take(&[")"]).is_some() {
+            return Ok(args);
+        }
+        loop {
+            args.push(self.binary(0)?);
+            match self.take(&[",", ")"]) {
+                Some(",") => {}
+                Some(_) => return Ok(args),
+                None => return Err("missing ')'".into()),
+            }
+        }
+    }
+
     fn unary(&mut self) -> Result<Expr, String> {
         if self.take(&["-"]).is_some() {
             return Ok(Expr::Neg(Box::new(self.unary()?)));
@@ -140,7 +164,10 @@ impl Tokens<'_> {
             Some(Token::Text(s)) => Ok(Expr::Value(Value::Text(s.into()))),
             Some(Token::Name("true")) => Ok(Expr::Value(Value::Num(1.0))),
             Some(Token::Name("false")) => Ok(Expr::Value(Value::Num(0.0))),
-            Some(Token::Name(name)) if is_name(name) => Ok(Expr::Var(name.into())),
+            Some(Token::Name(name)) if is_name(name) => {
+                let name = name.to_string();
+                Ok(if self.take(&["("]).is_some() { Expr::Call(name, self.args()?) } else { Expr::Var(name) })
+            }
             Some(Token::Name(s) | Token::Symbol(s)) => Err(format!("expected a value, found '{s}'")),
             None => Err("expected a value".into()),
         }
@@ -186,28 +213,32 @@ impl Expr {
     }
 
     /// Both ends of a range, lowest first.
-    pub fn range(&self, vars: &Vars) -> Result<(f64, f64), String> {
+    pub fn range(&self, context: &mut dyn Context) -> Result<(f64, f64), String> {
         let Expr::Op("..", a, b) = self else { return Err("expected a range, such as 1..10".into()) };
-        let (a, b) = (a.eval(vars)?.num()?, b.eval(vars)?.num()?);
+        let (a, b) = (a.eval(context)?.num()?, b.eval(context)?.num()?);
         Ok((a.min(b), a.max(b)))
     }
 
-    pub fn eval(&self, vars: &Vars) -> Result<Value, String> {
+    pub fn eval(&self, context: &mut dyn Context) -> Result<Value, String> {
         let (op, a, b) = match self {
             Expr::Value(v) => return Ok(v.clone()),
             Expr::Var(name) => {
-                return vars.get(name).cloned().ok_or_else(|| format!("unknown variable '{name}'"));
+                return context.var(name).ok_or_else(|| format!("unknown variable '{name}'"));
             }
-            Expr::Neg(e) => return Ok(Value::Num(-e.eval(vars)?.num()?)),
-            Expr::Not(e) => return Ok(truth(!e.eval(vars)?.is_true())),
+            Expr::Call(name, args) => {
+                let args = args.iter().map(|arg| arg.eval(context)).collect::<Result<_, _>>()?;
+                return context.call(name, args);
+            }
+            Expr::Neg(e) => return Ok(Value::Num(-e.eval(context)?.num()?)),
+            Expr::Not(e) => return Ok(truth(!e.eval(context)?.is_true())),
             Expr::Op(op, a, b) => (*op, a, b),
         };
         match op {
-            "and" => return Ok(truth(a.eval(vars)?.is_true() && b.eval(vars)?.is_true())),
-            "or" => return Ok(truth(a.eval(vars)?.is_true() || b.eval(vars)?.is_true())),
+            "and" => return Ok(truth(a.eval(context)?.is_true() && b.eval(context)?.is_true())),
+            "or" => return Ok(truth(a.eval(context)?.is_true() || b.eval(context)?.is_true())),
             // A range used as a value picks a random number from it.
             ".." => {
-                let (low, high) = self.range(vars)?;
+                let (low, high) = self.range(context)?;
                 let whole = low.fract() == 0.0 && high.fract() == 0.0;
                 return Ok(Value::Num(if whole {
                     low + (random() * (high - low + 1.0)).floor()
@@ -216,12 +247,12 @@ impl Expr {
                 }));
             }
             "in" => {
-                let (n, (low, high)) = (a.eval(vars)?.num()?, b.range(vars)?);
+                let (n, (low, high)) = (a.eval(context)?.num()?, b.range(context)?);
                 return Ok(truth(low <= n && n <= high));
             }
             _ => {}
         }
-        let (a, b) = (a.eval(vars)?, b.eval(vars)?);
+        let (a, b) = (a.eval(context)?, b.eval(context)?);
         match (op, &a, &b) {
             ("==", ..) => return Ok(truth(a == b)),
             ("!=", ..) => return Ok(truth(a != b)),
@@ -257,9 +288,21 @@ fn random() -> f64 {
 mod tests {
     use super::*;
 
+    impl Context for Vars {
+        fn var(&self, name: &str) -> Option<Value> {
+            self.get(name).cloned()
+        }
+
+        /// Every function joins its name and arguments.
+        fn call(&mut self, function: &str, args: Vec<Value>) -> Result<Value, String> {
+            let args: Vec<String> = args.iter().map(Value::to_string).collect();
+            Ok(Value::Text(format!("{function}:{}", args.join("|"))))
+        }
+    }
+
     fn eval(s: &str) -> Result<String, String> {
-        let vars = Vars::from([("x".into(), Value::Num(5.0)), ("name".into(), Value::Text("bob".into()))]);
-        Ok(Expr::parse(s)?.eval(&vars)?.to_string())
+        let mut vars = Vars::from([("x".into(), Value::Num(5.0)), ("name".into(), Value::Text("bob".into()))]);
+        Ok(Expr::parse(s)?.eval(&mut vars)?.to_string())
     }
 
     #[test]
@@ -276,6 +319,7 @@ mod tests {
             ("false or name == \"bob\"", "1"),
             ("\"hi \" + name + x", "hi bob5"),
             ("\"5\" == x", "0"),
+            ("f() + g(1, h(x), (2 + 3) * 2)", "f:g:1|h:5|10"),
             // The right side would fail if it ran.
             ("true or nope", "1"),
         ] {
@@ -291,6 +335,8 @@ mod tests {
             ("1 / 0", "can't divide by zero"),
             ("1 +", "expected a value"),
             ("(1", "missing ')'"),
+            ("f(1 2)", "missing ')'"),
+            ("f(1,)", "expected a value, found ')'"),
             ("1 2", "can't understand '1 2'"),
             ("x in 5", "'in' needs a range, such as 1..10"),
             ("\"a", "missing closing \""),
@@ -311,7 +357,7 @@ mod tests {
 
     #[test]
     fn templates() {
-        let text = |s| Expr::parse_template(s)?.eval(&Vars::from([("x".into(), Value::Num(5.0))]));
+        let text = |s| Expr::parse_template(s)?.eval(&mut Vars::from([("x".into(), Value::Num(5.0))]));
         assert_eq!(text(" a {x + 1}{{b} "), Ok(Value::Text(" a 6{b} ".into())));
         assert!(text("{x").is_err());
     }

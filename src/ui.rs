@@ -324,13 +324,20 @@ fn toggle_play(hwnd: HWND) {
         unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
     }
     let window = hwnd as usize;
-    PLAYING.set(Some(thread::spawn(move || {
+    let player = thread::Builder::new().stack_size(player::STACK_SIZE).spawn(move || {
         // Give the window underneath time to take focus after ours minimizes.
         thread::sleep(Duration::from_millis(200));
         let result = Player::new(&script, &events, &STOP, &mut input::Windows).play();
         unsafe { PostMessageW(window as HWND, WM_PLAY_DONE, 0, 0) };
         result
-    })));
+    });
+    match player {
+        Ok(player) => PLAYING.set(Some(player)),
+        Err(e) => {
+            stop_listening();
+            return error(hwnd, &format!("Can't start playing: {e}"));
+        }
+    }
     show_state(hwnd, "Playing. Press F10 to stop.");
 }
 

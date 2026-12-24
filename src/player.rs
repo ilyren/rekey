@@ -1,6 +1,6 @@
 //! Runs a parsed script. Knows nothing about Windows, so it can be tested anywhere.
 
-use crate::expr::{Expr, Value, Vars};
+use crate::expr::{Context, Expr, Value, Vars};
 use crate::script::{Block, Cmd, Key, Parser, Script, is_modifier};
 use std::collections::{HashSet, VecDeque};
 use std::io::BufRead;
@@ -65,6 +65,7 @@ pub fn read_input(input: impl BufRead, events: Sender<Event>) {
 #[derive(PartialEq)]
 enum Exit {
     Break,
+    Return(Value),
 }
 
 /// How long `press` holds a key. Games that poll input miss zero-length presses.
@@ -80,6 +81,11 @@ const MASK_KEY: Key = 0xE8;
 const MAX_CATCH_UP: Duration = Duration::from_millis(50);
 /// Shortest pass of an endless loop, so an empty one can't eat a whole CPU core.
 const MIN_PASS: Duration = Duration::from_millis(1);
+
+/// Functions deeper than this are most likely calling themselves without end.
+const MAX_CALLS: usize = 100;
+/// Stack for the thread that plays, enough for that many calls with loops and conditions in them.
+pub const STACK_SIZE: usize = 64 << 20;
 
 /// Time between the steps of a glide.
 const GLIDE_STEP_MS: f64 = 8.0;
@@ -98,6 +104,10 @@ pub struct Player<'a> {
     due: Instant,
     held: Vec<Key>,
     vars: Vars,
+    /// The parameters of each running function. Hotkeys add an empty one, so they only see `vars`.
+    frames: Vec<Vars>,
+    /// The stop key ended a function in the middle of a command.
+    aborted: bool,
     /// The line being run, for error messages.
     line: usize,
 }
@@ -121,15 +131,18 @@ impl<'a> Player<'a> {
             due: Instant::now(),
             held: Vec::new(),
             vars: Vars::new(),
+            frames: Vec::new(),
+            aborted: false,
             line: 0,
         }
     }
 
     pub fn play(&mut self) -> Result<(), String> {
-        let result = self.run(&self.script.main).and_then(|_| self.listen()).map_err(|e| match self.line {
-            0 => e,
-            line => format!("Line {line}: {e}"),
-        });
+        let result = match self.run(&self.script.main).and_then(|_| self.listen()) {
+            Err(_) if self.aborted => Ok(()),
+            Err(e) if self.line > 0 => Err(format!("Line {}: {e}", self.line)),
+            result => result,
+        };
         // Never leave keys stuck down, even if the script was stopped halfway.
         let held = std::mem::take(&mut self.held);
         let released = held.iter().rev().try_for_each(|&key| self.system.send(Action::Key(key, false)));
@@ -199,10 +212,20 @@ impl<'a> Player<'a> {
     fn interrupt(&mut self, block: &[(usize, Cmd)]) -> Result<(), String> {
         let line = self.line;
         self.due = Instant::now();
+        self.frames.push(Vars::new());
         self.run(block)?;
+        self.frames.pop();
         self.due = Instant::now();
         self.line = line;
         Ok(())
+    }
+
+    /// Parameters belong to their function. All other variables are shared.
+    fn set(&mut self, name: &str, value: Value) {
+        match self.frames.last_mut().and_then(|frame| frame.get_mut(name)) {
+            Some(param) => *param = value,
+            None => _ = self.vars.insert(name.into(), value),
+        }
     }
 
     fn stopped(&self) -> bool {
@@ -218,8 +241,8 @@ impl<'a> Player<'a> {
             let mut exit = None;
             match cmd {
                 Cmd::Set(name, value) => {
-                    let value = value.eval(&self.vars)?;
-                    self.vars.insert(name.clone(), value);
+                    let value = value.eval(self)?;
+                    self.set(name, value);
                 }
                 Cmd::Move(x, y, ms) => self.glide(x, y, ms.as_ref(), false)?,
                 Cmd::MoveBy(x, y, ms) => self.glide(x, y, ms.as_ref(), true)?,
@@ -235,7 +258,7 @@ impl<'a> Player<'a> {
                     self.system.send(Action::HScroll(delta.round() as i32))?;
                 }
                 Cmd::Type(text) => {
-                    let text = text.eval(&self.vars)?.to_string();
+                    let text = text.eval(self)?.to_string();
                     self.type_text(&text)?;
                 }
                 Cmd::Wait(ms) => {
@@ -248,22 +271,22 @@ impl<'a> Player<'a> {
                     }
                 }
                 Cmd::While(condition, body) => {
-                    while !self.stopped() && exit.is_none() && condition.eval(&self.vars)?.is_true() {
+                    while !self.stopped() && exit.is_none() && condition.eval(self)?.is_true() {
                         exit = self.endless_pass(body)?;
                         self.line = *line;
                     }
                 }
                 Cmd::For(name, range, body) => {
-                    let (mut i, last) = range.range(&self.vars)?;
+                    let (mut i, last) = range.range(self)?;
                     while i <= last && !self.stopped() && exit.is_none() {
-                        self.vars.insert(name.clone(), Value::Num(i));
+                        self.set(name, Value::Num(i));
                         exit = self.pass(body)?;
                         i += 1.0;
                     }
                 }
                 Cmd::If(branches) => {
                     for (condition, body) in branches {
-                        if condition.eval(&self.vars)?.is_true() {
+                        if condition.eval(self)?.is_true() {
                             exit = self.run(body)?;
                             break;
                         }
@@ -279,6 +302,8 @@ impl<'a> Player<'a> {
                     }
                 }
                 Cmd::Break => return Ok(Some(Exit::Break)),
+                Cmd::Return(value) => return Ok(Some(Exit::Return(value.eval(self)?))),
+                Cmd::Call(call) => _ = call.eval(self)?,
             }
             if exit == Some(Exit::Break) && !matches!(cmd, Cmd::If(_)) {
                 // It was for this loop.
@@ -291,11 +316,11 @@ impl<'a> Player<'a> {
         Ok(None)
     }
 
-    fn num(&self, expr: &Expr) -> Result<f64, String> {
-        expr.eval(&self.vars)?.num()
+    fn num(&mut self, expr: &Expr) -> Result<f64, String> {
+        expr.eval(self)?.num()
     }
 
-    fn ms(&self, expr: &Expr) -> Result<f64, String> {
+    fn ms(&mut self, expr: &Expr) -> Result<f64, String> {
         match self.num(expr)? {
             ms if ms < 0.0 => Err(format!("can't wait {ms} ms")),
             ms => Ok(ms),
@@ -412,6 +437,38 @@ impl<'a> Player<'a> {
         }
         self.due = due;
         Ok(())
+    }
+}
+
+impl Context for Player<'_> {
+    fn var(&self, name: &str) -> Option<Value> {
+        self.frames.last().and_then(|frame| frame.get(name)).or_else(|| self.vars.get(name)).cloned()
+    }
+
+    fn call(&mut self, name: &str, args: Vec<Value>) -> Result<Value, String> {
+        let script = self.script;
+        let function = script.functions.get(name).ok_or_else(|| format!("unknown function '{name}'"))?;
+        let (wanted, given) = (function.params.len(), args.len());
+        if wanted != given {
+            return Err(format!("'{name}' takes {wanted} value(s), but got {given}"));
+        }
+        if self.frames.len() >= MAX_CALLS {
+            return Err(format!("'{name}' is called too deep. Does it call itself without end?"));
+        }
+        let line = self.line;
+        self.frames.push(function.params.iter().cloned().zip(args).collect());
+        let exit = self.run(&function.body)?;
+        self.frames.pop();
+        if self.stopped() {
+            // The command that needs the result must not run without it.
+            self.aborted = true;
+            return Err("stopped".into());
+        }
+        self.line = line;
+        Ok(match exit {
+            Some(Exit::Return(value)) => value,
+            _ => Value::Num(0.0),
+        })
     }
 }
 
@@ -548,6 +605,54 @@ mod tests {
     }
 
     #[test]
+    fn functions_take_values_and_return_one() {
+        let text = "move add(1, add(2, 3)) nothing()\n\
+            function add(a, b)\nrepeat\nif true\nreturn a + b\nend\nend\nend\n\
+            function nothing()\nend";
+        assert_eq!(play(text), ["Move(6, 0)"]);
+        assert_eq!(play("function f(n)\nif n > 0\nf(n - 1)\nmove n 0\nend\nend\nf(2)"), ["Move(1, 0)", "Move(2, 0)"]);
+        assert_eq!(play_input("function f(n)\nmove n 0\nend", "f(3)").unwrap(), ["Move(3, 0)"]);
+    }
+
+    #[test]
+    fn only_parameters_are_local() {
+        let text = "a = 1\nb = 1\nfunction f(a)\na = 5\nb = 5\nend\nf(2)\nmove a b";
+        assert_eq!(play(text), ["Move(1, 5)"]);
+        // A hotkey that interrupts a function does not see its parameters.
+        let text = "on f6\nmove a 0\nend\na = 1\nfunction f(a)\nwait 1\nmove a 0\nend\nf(2)";
+        assert_eq!(play_with(text, vec![Event::Hotkey(0)]).unwrap(), ["Move(1, 0)", "Move(2, 0)"]);
+    }
+
+    #[test]
+    fn bad_calls_are_explained() {
+        for (text, error) in [
+            ("f()", "Line 1: unknown function 'f'"),
+            ("function f(a)\nend\nf()", "Line 3: 'f' takes 1 value(s), but got 0"),
+            ("function f()\nend\nwait f() - 1", "Line 3: can't wait -1 ms"),
+            (
+                "function f()\nrepeat 1\nif 1\nrepeat 1\nif 1\nx = 1 + f()\nend\nend\nend\nend\nend\nf()",
+                "Line 6: 'f' is called too deep. Does it call itself without end?",
+            ),
+        ] {
+            let player = std::thread::Builder::new().stack_size(STACK_SIZE).spawn(move || try_play(text)).unwrap();
+            assert_eq!(player.join().unwrap(), Err(error.into()));
+        }
+    }
+
+    #[test]
+    fn stopping_inside_a_function_is_not_an_error() {
+        let stop = AtomicBool::new(false);
+        let mut sent = 0;
+        let mut system = Fake(|_: Action| {
+            sent += 1;
+            stop.store(true, Ordering::Relaxed);
+        });
+        let script = parse("function f()\ntype a\nreturn 1\nend\nmove (1 / f()) 0").unwrap();
+        assert_eq!(Player::new(&script, &no_events(), &stop, &mut system).play(), Ok(()));
+        assert_eq!(sent, 1);
+    }
+
+    #[test]
     fn hotkeys_run_during_waits_and_change_variables() {
         let text = "on f6\nx = 5\ntype hotkey\nend\nx = 1\nmove x x\nwait 1\nmove x x";
         assert_eq!(play_with(text, vec![Event::Hotkey(0)]).unwrap(), ["Move(1, 1)", "Type(\"hotkey\")", "Move(5, 5)"]);
@@ -581,7 +686,7 @@ mod tests {
     fn bad_input_stops_the_script() {
         for (input, error) in [
             ("type a\nfoo\ntype b", "Input line 2: can't understand 'foo'"),
-            ("on x\nend", "Input line 2: 'on' and 'remap' only work in the script itself"),
+            ("on x\nend", "Input line 2: 'on', 'remap' and 'function' only work in the script itself"),
             ("repeat 2", "Input: Line 1: this block has no 'end'"),
             ("wait y", "Line 1: (of the input) unknown variable 'y'"),
         ] {

@@ -1,6 +1,7 @@
 //! The .rekey text format.
 
 use crate::expr::{Expr, Value, is_name};
+use std::collections::HashMap;
 use std::mem::{replace, take};
 
 /// Windows virtual-key code, plus `EXT` for extended keys. Mouse buttons have VK codes too.
@@ -33,12 +34,16 @@ pub enum Cmd {
     If(Vec<(Expr, Block)>),
     /// Leaves the innermost loop.
     Break,
+    /// Leaves the function with this value.
+    Return(Expr),
+    /// Calls a function and ignores its result.
+    Call(Expr),
 }
 
 /// Command names, which can't be variables.
 const COMMANDS: &[&str] = &[
     "move", "moveby", "down", "up", "press", "type", "scroll", "hscroll", "wait", "repeat", "while", "for", "if",
-    "else", "end", "on", "remap", "break",
+    "else", "end", "on", "remap", "break", "function", "return",
 ];
 
 #[rustfmt::skip]
@@ -89,6 +94,11 @@ pub struct Hotkey {
     pub body: Block,
 }
 
+pub struct Function {
+    pub params: Vec<String>,
+    pub body: Block,
+}
+
 #[derive(Default)]
 pub struct Script {
     /// Runs once, at the start.
@@ -96,6 +106,7 @@ pub struct Script {
     pub hotkeys: Vec<Hotkey>,
     /// From, to.
     pub remaps: Vec<(Key, Key)>,
+    pub functions: HashMap<String, Function>,
 }
 
 /// Reads a script line by line.
@@ -105,6 +116,7 @@ pub struct Parser {
     cmds: Block,
     hotkeys: Vec<Hotkey>,
     remaps: Vec<(Key, Key)>,
+    functions: HashMap<String, Function>,
     /// Blocks we are inside of. Each keeps the commands that came before it until its `end`.
     outer: Vec<Open>,
 }
@@ -117,6 +129,8 @@ struct Open {
 
 enum Kind {
     On(Vec<Key>),
+    /// Name and parameters.
+    Function(String, Vec<String>),
     Repeat(Option<Expr>),
     While(Expr),
     For(String, Expr),
@@ -141,6 +155,14 @@ impl Parser {
         {
             return self.push(Cmd::Set(name.trim_end().into(), Expr::parse(uncomment(value))?));
         }
+        if let Some((name, _)) = line.split_once('(')
+            && can_name_function(name.trim_end())
+        {
+            return match Expr::parse(uncomment(line))? {
+                call @ Expr::Call(..) => self.push(Cmd::Call(call)),
+                _ => Err(format!("can't understand '{}'", line.trim_end())),
+            };
+        }
 
         let (name, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let code = uncomment(rest).trim();
@@ -155,7 +177,7 @@ impl Parser {
             ("down", [key]) => self.push(Cmd::Down(parse_key(key)?)),
             ("up", [key]) => self.push(Cmd::Up(parse_key(key)?)),
             ("press", [combo]) => self.push(Cmd::Press(parse_combo(combo)?)),
-            ("on" | "remap", _) if !self.outer.is_empty() => {
+            ("on" | "remap" | "function", _) if !self.outer.is_empty() => {
                 Err(format!("'{name}' can't be inside another block. Is an 'end' missing?"))
             }
             ("on", [combo]) => {
@@ -168,6 +190,19 @@ impl Parser {
                 check_trigger(from)?;
                 self.remaps.push((from, parse_key(to)?));
                 Ok(())
+            }
+            ("function", _) => {
+                let (name, params) = parse_function(code).ok_or("'function' looks like this: function add(a, b)")?;
+                if self.functions.contains_key(&name) {
+                    return Err(format!("there already is a function '{name}'"));
+                }
+                self.open(Kind::Function(name, params))
+            }
+            ("return", _) => {
+                if !matches!(self.outer.first(), Some(Open { kind: Kind::Function(..), .. })) {
+                    return Err("'return' only works inside a function".into());
+                }
+                self.push(Cmd::Return(Expr::parse(if code.is_empty() { "0" } else { code })?))
             }
             ("type", _) => self.push(Cmd::Type(Expr::parse_template(rest)?)),
             ("scroll", _) => self.push(Cmd::Scroll(Expr::parse(code)?)),
@@ -201,8 +236,8 @@ impl Parser {
 
     /// The commands so far, unless a block is still open. For running input as it comes in.
     pub fn take_ready(&mut self) -> Result<Option<Block>, String> {
-        if !self.hotkeys.is_empty() || !self.remaps.is_empty() {
-            return Err("'on' and 'remap' only work in the script itself".into());
+        if !self.hotkeys.is_empty() || !self.remaps.is_empty() || !self.functions.is_empty() {
+            return Err("'on', 'remap' and 'function' only work in the script itself".into());
         }
         let ready = self.outer.is_empty() && !self.cmds.is_empty();
         Ok(ready.then(|| take(&mut self.cmds)))
@@ -212,7 +247,9 @@ impl Parser {
     pub fn finish(mut self) -> Result<Script, String> {
         match self.outer.pop() {
             Some(open) => Err(format!("Line {}: this block has no 'end'", open.line)),
-            None => Ok(Script { main: self.cmds, hotkeys: self.hotkeys, remaps: self.remaps }),
+            None => {
+                Ok(Script { main: self.cmds, hotkeys: self.hotkeys, remaps: self.remaps, functions: self.functions })
+            }
         }
     }
 
@@ -245,6 +282,10 @@ impl Parser {
                 self.hotkeys.push(Hotkey { keys, body });
                 return Ok(());
             }
+            Kind::Function(name, params) => {
+                self.functions.insert(name, Function { params, body });
+                return Ok(());
+            }
             Kind::Repeat(count) => Cmd::Repeat(count, body),
             Kind::While(condition) => Cmd::While(condition, body),
             Kind::For(name, range) => Cmd::For(name, range, body),
@@ -256,6 +297,21 @@ impl Parser {
         self.cmds.push((open.line, cmd));
         Ok(())
     }
+}
+
+fn can_name_function(s: &str) -> bool {
+    is_name(s) && !COMMANDS.contains(&s.to_lowercase().as_str())
+}
+
+/// The name and parameters in `add(a, b)`.
+fn parse_function(s: &str) -> Option<(String, Vec<String>)> {
+    let (name, params) = s.strip_suffix(')')?.split_once('(')?;
+    let mut params: Vec<&str> = params.split(',').map(str::trim).collect();
+    if params == [""] {
+        params.clear();
+    }
+    let valid = can_name_function(name.trim_end()) && params.iter().all(|p| is_name(p) && !COMMANDS.contains(p));
+    valid.then(|| (name.trim_end().into(), params.into_iter().map(String::from).collect()))
 }
 
 fn parse_combo(s: &str) -> Result<Vec<Key>, String> {
@@ -322,6 +378,11 @@ mod tests {
             ("jump", "Line 1: can't understand 'jump'"),
             ("wait = 5", "Line 1: unexpected '='"),
             ("if 1\nbreak\nend", "Line 2: 'break' only works inside repeat, while and for"),
+            ("return 1", "Line 1: 'return' only works inside a function"),
+            ("function f(1)\nend", "Line 1: 'function' looks like this: function add(a, b)"),
+            ("function wait(a)\nend", "Line 1: 'function' looks like this: function add(a, b)"),
+            ("function f()\nend\nfunction f()\nend", "Line 3: there already is a function 'f'"),
+            ("f(1) + 2", "Line 1: can't understand 'f(1) + 2'"),
             ("end", "Line 1: 'end' without a block to end"),
             ("else", "Line 1: 'else' without 'if'"),
             ("if 1\nelse\nelse\nend", "Line 3: 'else' without 'if'"),
