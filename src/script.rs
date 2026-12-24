@@ -25,10 +25,17 @@ pub enum Cmd {
     Wait(Expr),
     /// `None` repeats until stopped.
     Repeat(Option<Expr>, Block),
+    While(Expr, Block),
+    /// Variable, range, body.
+    For(String, Expr, Block),
+    /// Runs the first block whose condition holds.
+    If(Vec<(Expr, Block)>),
 }
 
 /// Command names, which can't be variables.
-const COMMANDS: &[&str] = &["move", "down", "up", "press", "type", "scroll", "hscroll", "wait", "repeat", "end"];
+const COMMANDS: &[&str] = &[
+    "move", "down", "up", "press", "type", "scroll", "hscroll", "wait", "repeat", "while", "for", "if", "else", "end",
+];
 
 #[rustfmt::skip]
 const NAMES: &[(Key, &str)] = &[
@@ -85,6 +92,13 @@ struct Open {
 
 enum Kind {
     Repeat(Option<Expr>),
+    While(Expr),
+    For(String, Expr),
+    If {
+        done: Vec<(Expr, Block)>,
+        /// `None` once inside the final `else`.
+        condition: Option<Expr>,
+    },
 }
 
 impl Parser {
@@ -122,6 +136,18 @@ impl Parser {
             ("wait", _) => self.push(Cmd::Wait(Expr::parse(code)?)),
             ("repeat", []) => self.open(Kind::Repeat(None)),
             ("repeat", _) => self.open(Kind::Repeat(Some(Expr::parse(code)?))),
+            ("while", _) => self.open(Kind::While(Expr::parse(code)?)),
+            ("for", [name, "in", ..]) if is_name(name) && !COMMANDS.contains(name) => {
+                let range = Expr::parse(code.split_once(" in ").map_or("", |(_, range)| range))?;
+                if !range.is_range() {
+                    return Err("'for' needs a range: for i in 1..10".into());
+                }
+                self.open(Kind::For(name.to_string(), range))
+            }
+            ("for", _) => Err("'for' looks like this: for i in 1..10".into()),
+            ("if", _) => self.open(Kind::If { done: vec![], condition: Some(Expr::parse(code)?) }),
+            ("else", []) => self.next_branch(None),
+            ("else", ["if", ..]) => self.next_branch(Some(Expr::parse(&code["if".len()..])?)),
             ("end", []) => self.close(),
             _ => Err(format!("can't understand '{}'", line.trim_end())),
         }
@@ -137,11 +163,28 @@ impl Parser {
         Ok(())
     }
 
+    fn next_branch(&mut self, next: Option<Expr>) -> Result<(), String> {
+        match self.outer.last_mut() {
+            Some(Open { kind: Kind::If { done, condition }, .. }) if condition.is_some() => {
+                done.extend(condition.take().map(|c| (c, take(&mut self.cmds))));
+                *condition = next;
+                Ok(())
+            }
+            _ => Err("'else' without 'if'".into()),
+        }
+    }
+
     fn close(&mut self) -> Result<(), String> {
         let open = self.outer.pop().ok_or("'end' without a block to end")?;
         let body = replace(&mut self.cmds, open.before);
         let cmd = match open.kind {
             Kind::Repeat(count) => Cmd::Repeat(count, body),
+            Kind::While(condition) => Cmd::While(condition, body),
+            Kind::For(name, range) => Cmd::For(name, range, body),
+            Kind::If { mut done, condition } => {
+                done.push((condition.unwrap_or(Expr::Value(Value::Num(1.0))), body));
+                Cmd::If(done)
+            }
         };
         self.cmds.push((open.line, cmd));
         Ok(())
@@ -204,6 +247,10 @@ mod tests {
             ("jump", "Line 1: can't understand 'jump'"),
             ("wait = 5", "Line 1: unexpected '='"),
             ("end", "Line 1: 'end' without a block to end"),
+            ("else", "Line 1: 'else' without 'if'"),
+            ("if 1\nelse\nelse\nend", "Line 3: 'else' without 'if'"),
+            ("for i in 5\nend", "Line 1: 'for' needs a range: for i in 1..10"),
+            ("if 1\nrepeat\nend", "Line 1: this block has no 'end'"),
             ("\nrepeat 2\nwait 1", "Line 2: this block has no 'end'"),
         ] {
             assert_eq!(parse(text), Err(error.to_string()));

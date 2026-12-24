@@ -1,6 +1,6 @@
 //! Runs a parsed script. Knows nothing about Windows, so it can be tested anywhere.
 
-use crate::expr::{Expr, Vars};
+use crate::expr::{Expr, Value, Vars};
 use crate::script::{Cmd, Key};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
@@ -85,6 +85,28 @@ impl<'a> Player<'a> {
                 Cmd::Repeat(None, body) => {
                     while !self.stopped() {
                         self.endless_pass(body)?;
+                    }
+                }
+                Cmd::While(condition, body) => {
+                    while !self.stopped() && condition.eval(&self.vars)?.is_true() {
+                        self.endless_pass(body)?;
+                        self.line = *line;
+                    }
+                }
+                Cmd::For(name, range, body) => {
+                    let (mut i, last) = range.range(&self.vars)?;
+                    while i <= last && !self.stopped() {
+                        self.vars.insert(name.clone(), Value::Num(i));
+                        self.run(body)?;
+                        i += 1.0;
+                    }
+                }
+                Cmd::If(branches) => {
+                    for (condition, body) in branches {
+                        if condition.eval(&self.vars)?.is_true() {
+                            self.run(body)?;
+                            break;
+                        }
                     }
                 }
                 Cmd::Repeat(Some(count), body) => {
@@ -191,6 +213,19 @@ mod tests {
     fn variables() {
         let text = "x=5 # five\nname = \"a # b\"\nrepeat 2\nx = x * 2\nend\nmove (x + 1) -x\ntype {name}: {x}";
         assert_eq!(play(text), ["Move(21, -20)", "Type(\"a # b: 20\")"]);
+    }
+
+    #[test]
+    fn if_picks_the_first_true_branch() {
+        let text = "for i in 1..4\nif i == 1\ntype one\nelse if i in 2..3\ntype some\nelse\ntype many\nend\nend";
+        assert_eq!(play(text), ["Type(\"one\")", "Type(\"some\")", "Type(\"some\")", "Type(\"many\")"]);
+        assert!(play("if 0\ntype a\nend").is_empty());
+    }
+
+    #[test]
+    fn while_runs_until_its_condition_fails() {
+        assert_eq!(play("x = 0\nwhile x < 2\nx = x + 1\nend\ntype {x}"), ["Type(\"2\")"]);
+        assert_eq!(try_play("x = 1\nwhile x < y\nend"), Err("Line 2: unknown variable 'y'".into()));
     }
 
     #[test]
