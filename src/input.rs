@@ -165,3 +165,95 @@ fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
         Err(format!("Windows blocked the input: {}", std::io::Error::last_os_error()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Virtual key, scan code and flags.
+    fn key_parts(input: &INPUT) -> (u16, u16, KEYBD_EVENT_FLAGS) {
+        assert_eq!(input.r#type, INPUT_KEYBOARD);
+        let ki = unsafe { input.Anonymous.ki };
+        (ki.wVk, ki.wScan, ki.dwFlags)
+    }
+
+    fn mouse_parts(input: &INPUT) -> MOUSEINPUT {
+        assert_eq!(input.r#type, INPUT_MOUSE);
+        unsafe { input.Anonymous.mi }
+    }
+
+    #[test]
+    fn mouse_buttons_are_clicks() {
+        for (button, down, up, data) in [
+            (1, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+            (2, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+            (4, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+            (5, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1),
+            (6, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2),
+        ] {
+            for (is_down, flags) in [(true, down), (false, up)] {
+                let mi = mouse_parts(&key_input(button, is_down));
+                assert_eq!((mi.dwFlags, mi.mouseData, mi.dx, mi.dy), (flags, data, 0, 0), "{button}");
+            }
+        }
+    }
+
+    #[test]
+    fn extended_keys_are_marked() {
+        // Enter, and Enter on the numpad.
+        let (vk, scan, flags) = key_parts(&key_input(0x0D, true));
+        assert_eq!((vk, flags), (0x0D, 0));
+        assert_ne!(scan, 0);
+        assert_eq!(key_parts(&key_input(0x0D, false)), (0x0D, scan, KEYEVENTF_KEYUP));
+        assert_eq!(key_parts(&key_input(0x0D | EXT, true)), (0x0D, scan, KEYEVENTF_EXTENDEDKEY));
+        assert_eq!(key_parts(&key_input(0x0D | EXT, false)), (0x0D, scan, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP));
+    }
+
+    #[test]
+    fn characters_without_a_key_go_down_and_up() {
+        let up = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        let parts = |c| plain(c).iter().map(key_parts).collect::<Vec<_>>();
+        assert_eq!(parts('\u{2603}'), [(0, 0x2603, KEYEVENTF_UNICODE), (0, 0x2603, up)]);
+        // Two UTF-16 units.
+        let units = [0xD83D, 0xDE00].map(|unit| [(0, unit, KEYEVENTF_UNICODE), (0, unit, up)]);
+        assert_eq!(parts('\u{1F600}'), units.concat());
+    }
+
+    #[test]
+    fn moves_land_on_the_exact_pixel() {
+        let metric = |index| unsafe { GetSystemMetrics(index) };
+        let (left, top) = (metric(SM_XVIRTUALSCREEN), metric(SM_YVIRTUALSCREEN));
+        let (width, height) = (metric(SM_CXVIRTUALSCREEN), metric(SM_CYVIRTUALSCREEN));
+        // The pixel, counted from the top left corner of all screens.
+        let pixel = |x, y| {
+            let mi = mouse_parts(&move_input(x, y));
+            assert_eq!(mi.dwFlags, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
+            let unscale = |value: i32, size: i32| (i64::from(value) * i64::from(size) / 65536) as i32;
+            (unscale(mi.dx, width), unscale(mi.dy, height))
+        };
+        for i in 0..width.max(height) {
+            let (x, y) = (i.min(width - 1), i.min(height - 1));
+            assert_eq!(pixel(left + x, top + y), (x, y));
+        }
+        assert_eq!(pixel(left - 50, top - 50), (0, 0));
+        assert_eq!(pixel(left + width + 50, top + height + 50), (width - 1, height - 1));
+    }
+
+    #[test]
+    fn letters_have_a_key_and_symbols_do_not() {
+        let layout = unsafe { GetKeyboardLayout(0) };
+        // Caps Lock turns Shift around.
+        let caps = unsafe { GetKeyState(VK_CAPITAL.into()) } & 1 != 0;
+        assert_eq!(key_for('e', layout), Some((0x45, caps)));
+        assert_eq!(key_for('E', layout), Some((0x45, !caps)));
+        assert_eq!(key_for('\u{2603}', layout), None);
+        assert_eq!(key_for('\u{1F600}', layout), None);
+    }
+
+    #[test]
+    fn held_keys_are_the_ones_the_hooks_saw() {
+        HELD[0x1FF].store(true, Ordering::Relaxed);
+        assert!(Windows.is_held(0x1FF));
+        assert!(!Windows.is_held(0x1FE));
+    }
+}

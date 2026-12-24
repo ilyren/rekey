@@ -141,4 +141,19 @@ mod tests {
         assert_eq!(t.key_event(CAPS, false), Send(CTRL));
         assert!(t.held_remaps().is_empty());
     }
+
+    #[test]
+    fn hooks_are_only_needed_for_what_the_script_uses() {
+        // Script, whether it has no triggers, and whether one of them is a mouse button.
+        for (text, empty, mouse) in [
+            ("type a", true, false),
+            ("on x\nend", false, false),
+            ("remap a b", false, false),
+            ("on ctrl+mouse5\nend", false, true),
+            ("remap mouseleft a", false, true),
+        ] {
+            let t = triggers(text);
+            assert_eq!((t.is_empty(), t.use_mouse()), (empty, mouse), "{text}");
+        }
+    }
 }

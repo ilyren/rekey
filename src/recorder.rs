@@ -710,4 +710,163 @@ mod tests {
         r.key(0, 0x41, false, None);
         assert_eq!(r.finish(true), "down shift\ndown a\ndown a\nup a\n");
     }
+
+    fn moves(r: &mut Recorder, list: &[(u64, i32, i32)]) {
+        list.iter().for_each(|&(t, x, y)| r.mouse_move(t, x, y));
+    }
+
+    /// Presses and releases keys at the given times.
+    fn timed(list: &[(u64, Key, bool)]) -> String {
+        let mut r = Recorder::new(10, false);
+        list.iter().for_each(|&(t, key, down)| r.key(t, key, down, None));
+        r.finish(false)
+    }
+
+    #[test]
+    fn recordings_can_start_at_any_time() {
+        let mut r = Recorder::new(10, false);
+        moves(&mut r, &[(5000, 0, 0), (5010, 1, 1), (5020, 2, 2)]);
+        r.mouse_button(5050, 2, 2, 1, true);
+        assert_eq!(r.finish(true), "move 0 0\nwait 20\nmove 2 2\nwait 30\ndown mouseleft\n");
+        let mut r = Recorder::new(10, false);
+        r.scroll(5000, 1, 1, 120, false);
+        r.scroll(5050, 1, 1, 120, false);
+        assert_eq!(r.finish(false), "move 1 1\nscroll 2\n");
+    }
+
+    #[test]
+    fn only_tidy_waits_are_rounded_and_the_rest_carries_over() {
+        for (exact, expected) in [
+            (false, "down shift\nwait 410\nup shift\nwait 410\ndown shift\nwait 420\nup shift\n"),
+            (true, "down shift\nwait 414\nup shift\nwait 414\ndown shift\nwait 414\nup shift\n"),
+        ] {
+            let mut r = Recorder::new(10, false);
+            for i in 0..4 {
+                r.key(i * 414, SHIFT, i % 2 == 0, None);
+            }
+            assert_eq!(r.finish(exact), expected);
+        }
+    }
+
+    #[test]
+    fn scrolling_only_adds_up_in_one_direction() {
+        let mut r = Recorder::new(10, false);
+        for (t, delta, sideways) in [(0, 120, false), (50, -120, false), (100, -120, true)] {
+            r.scroll(t, 1, 1, delta, sideways);
+        }
+        assert_eq!(r.finish(false), "move 1 1\nscroll 1\nwait 50\nscroll -1\nwait 50\nhscroll -1\n");
+    }
+
+    #[test]
+    fn a_tap_lasts_at_most_300_ms() {
+        assert_eq!(timed(&[(0, ENTER, true), (300, ENTER, false)]), "press enter\n");
+        assert_eq!(timed(&[(0, ENTER, true), (301, ENTER, false)]), "down enter\nwait 300\nup enter\n");
+        // Repeating while held does something in many programs, so it is no tap.
+        assert_eq!(
+            timed(&[(0, ENTER, true), (250, ENTER, true), (280, ENTER, false)]),
+            "down enter\nwait 250\ndown enter\nwait 30\nup enter\n"
+        );
+    }
+
+    #[test]
+    fn a_shortcut_lasts_at_most_a_second() {
+        let ctrl_c = |end| timed(&[(5000, CTRL, true), (5950, 0x43, true), (5990, 0x43, false), (end, CTRL, false)]);
+        assert_eq!(ctrl_c(6000), "press ctrl+c\n");
+        assert!(ctrl_c(6001).starts_with("down ctrl\n"));
+    }
+
+    #[test]
+    fn other_input_during_a_shortcut_or_click_is_kept() {
+        assert_eq!(
+            timed(&[(0, ENTER, true), (400, CTRL, true), (440, ENTER, false), (480, CTRL, false)]),
+            "down enter\nwait 400\ndown ctrl\nwait 40\nup enter\nwait 40\nup ctrl\n"
+        );
+        assert_eq!(
+            timed(&[(0, 1, true), (40, ENTER, true), (80, ENTER, false), (120, 1, false)]),
+            "down mouseleft\nwait 40\npress enter\nwait 60\nup mouseleft\n"
+        );
+    }
+
+    #[test]
+    fn typing_goes_on_after_a_pause_of_up_to_500_ms() {
+        for (pause, expected) in [(500, "type ab\n"), (501, "type a\nwait 460\ntype b\n")] {
+            let mut r = Recorder::new(10, false);
+            for (t, key, c) in [(0, 0x41, 'a'), (pause, 0x42, 'b')] {
+                r.key(t, key, true, Some(c));
+                r.key(t + 40, key, false, None);
+            }
+            assert_eq!(r.finish(false), expected);
+        }
+    }
+
+    #[test]
+    fn shift_can_be_pressed_for_every_capital() {
+        assert_eq!(tidy("+shift +H -H -shift +shift +I -I -shift"), "type HI\n");
+    }
+
+    #[test]
+    fn a_row_of_the_same_character_is_not_a_repeat() {
+        assert_eq!(type_line("aaaaaaaa"), "type aaaaaaaa");
+        assert_eq!(type_line("abababab"), "repeat 4\n  type ab\nend");
+    }
+
+    #[test]
+    fn a_diagonal_path_is_one_glide() {
+        let mut r = Recorder::new(100, false);
+        for i in 0..=20 {
+            r.mouse_move(i * 10, 100 + i as i32 * 5, 100 + i as i32 * 10);
+        }
+        assert_eq!(r.finish(false), "move 100 100\nmove 200 300 200\n");
+    }
+
+    #[test]
+    fn a_glide_covers_at_most_100_moves() {
+        let mut r = Recorder::new(100, false);
+        for i in 0..=250 {
+            r.mouse_move(i * 10, i as i32, 0);
+        }
+        assert_eq!(r.finish(false), "move 0 0\nmove 100 0 1000\nmove 200 0 1000\nmove 250 0 500\n");
+    }
+
+    #[test]
+    fn a_pause_of_more_than_100_ms_splits_a_path() {
+        let path = |list: &[(u64, i32, i32)]| {
+            let mut r = Recorder::new(100, false);
+            moves(&mut r, list);
+            r.finish(false)
+        };
+        assert_eq!(path(&[(0, 0, 0), (100, 1, 0), (200, 2, 0)]), "move 0 0\nmove 2 0 200\n");
+        assert_eq!(
+            path(&[(0, 0, 0), (50, 1, 0), (100, 2, 0), (250, 5, 0), (300, 6, 0)]),
+            "move 0 0\nmove 2 0 100\nwait 150\nmove 5 0\nmove 6 0 50\n"
+        );
+    }
+
+    #[test]
+    fn moves_at_the_same_time_are_jumps() {
+        let mut r = Recorder::new(10, false);
+        r.mouse_move(0, 0, 0);
+        r.mouse_button(0, 5, 5, 1, true);
+        r.mouse_button(40, 5, 5, 1, false);
+        assert_eq!(r.finish(false), "move 0 0\nmove 5 5\npress mouseleft\n");
+    }
+
+    #[test]
+    fn a_repeat_has_to_save_three_lines() {
+        let items = |waits: &[u64]| waits.iter().map(|&w| (w, "press enter".to_string())).collect::<Vec<_>>();
+        assert_eq!(fold_repeats(items(&[0; 6])), [(0, "repeat 6\n  press enter\nend".to_string())]);
+        // The wait before the first press stays outside, so folding does not save that line.
+        assert_eq!(fold_repeats(items(&[70, 0, 0, 0, 0])).len(), 5);
+        // Longer waits may differ more.
+        let folded = fold_repeats(items(&[0, 400, 520, 400, 520]));
+        assert_eq!(folded, [(0, "repeat 5\n  press enter\n  wait 460\nend".to_string())]);
+    }
+
+    #[test]
+    fn two_passes_are_enough_for_a_repeat() {
+        let keys = ["a", "b", "c", "d", "e"];
+        let items: Vec<_> = keys.iter().chain(&keys).map(|key| (0, format!("press {key}"))).collect();
+        let body: String = keys.iter().map(|key| format!("  press {key}\n")).collect();
+        assert_eq!(fold_repeats(items), [(0, format!("repeat 2\n{body}end"))]);
+    }
 }

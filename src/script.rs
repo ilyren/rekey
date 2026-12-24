@@ -516,6 +516,36 @@ mod tests {
     }
 
     #[test]
+    fn numpad_digits_have_readable_names() {
+        assert_eq!((key_name(0x60), key_name(0x69)), ("numpad0".into(), "numpad9".into()));
+    }
+
+    #[test]
+    fn quotes_protect_parentheses_and_spaces() {
+        for text in ["(", ")", "a b", "a, b"] {
+            let script = parse(&format!("move f(\"{text}\") 2\nfunction f(a)\nend")).unwrap();
+            assert!(matches!(&script.main[0].1, Cmd::Move(_, y, None) if *y == Expr::Value(Value::Num(2.0))), "{text}");
+        }
+    }
+
+    #[test]
+    fn chosen_control_keys_replace_the_defaults() {
+        // The keys can be set only once per process, so this test runs itself again in a new one.
+        const CHILD: &str = "REKEY_TEST_CONTROL_KEYS";
+        if std::env::var_os(CHILD).is_some() {
+            CONTROL_KEYS.set(ControlKeys { record: 0x76, stop: 0x77 }).unwrap();
+            assert!(parse("on f8\nend").is_err());
+            assert!(parse("on f10\nend").is_ok());
+            return;
+        }
+        let name = "script::tests::chosen_control_keys_replace_the_defaults";
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let output = child.args(["--exact", name]).env(CHILD, "1").output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
     fn a_hotkey_can_use_swapped_modifiers() {
         assert!(parse("remap capslock ctrl\nremap ctrl capslock\non ctrl+x\nend").is_ok());
     }
@@ -534,6 +564,11 @@ mod tests {
             ("wait 1\ndown foo", "Line 2: unknown key 'foo'"),
             ("wait 1 +", "Line 1: expected a value"),
             ("move 1", "Line 1: move needs x and y. Put math in parentheses: move (x + 10) y"),
+            ("move 1 2 3 4", "Line 1: move needs x and y. Put math in parentheses: move (x + 10) y"),
+            ("press foo", "Line 1: unknown key 'foo'"),
+            ("for i", "Line 1: 'for' looks like this: for i in 1..10"),
+            ("for 5 in 1..3\nend", "Line 1: 'for' looks like this: for i in 1..10"),
+            ("for wait in 1..3\nend", "Line 1: 'for' looks like this: for i in 1..10"),
             ("jump", "Line 1: can't understand 'jump'"),
             ("wait = 5", "Line 1: unexpected '='"),
             ("if 1\nbreak\nend", "Line 2: 'break' only works inside repeat, while and for"),

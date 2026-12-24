@@ -358,6 +358,19 @@ mod tests {
             ("\"5\" == x", "0"),
             ("f() + g(1, h(x), (2 + 3) * 2)", "f:g:1|h:5|10"),
             ("not held(a) and held( 5 )", "1"),
+            ("true and false", "0"),
+            // "not" binds tighter than "or".
+            ("not false or true", "1"),
+            ("not \"\"", "1"),
+            ("not name", "0"),
+            ("6 / 4", "1.5"),
+            ("5 != 3", "1"),
+            ("5 != 5", "0"),
+            ("name != \"al\"", "1"),
+            ("2 <= 2", "1"),
+            ("3 <= 2", "0"),
+            ("2 >= 2", "1"),
+            ("1 >= 2", "0"),
             // The right side would fail if it ran.
             ("true or nope", "1"),
         ] {
@@ -372,6 +385,7 @@ mod tests {
             ("name * 2", "\"bob\" is not a number"),
             ("1 / 0", "can't divide by zero"),
             ("1 +", "expected a value"),
+            ("1 + and", "expected a value, found 'and'"),
             ("(1", "missing ')'"),
             ("f(1 2)", "missing ')'"),
             ("f(1,)", "expected a value, found ')'"),
@@ -392,7 +406,16 @@ mod tests {
         seen.sort();
         seen.dedup();
         assert_eq!(seen, ["1", "2", "3"]);
-        assert!((0.5..=1.5).contains(&eval("0.5..1.5").unwrap().parse().unwrap()));
+    }
+
+    #[test]
+    fn a_range_with_a_fraction_picks_any_number_in_it() {
+        // One whole end is not enough to pick whole numbers only.
+        for (range, low, high) in [("0.5..1.5", 0.5, 1.5), ("10..10.5", 10.0, 10.5), ("9.5..10", 9.5, 10.0)] {
+            let picks: Vec<f64> = (0..500).map(|_| eval(range).unwrap().parse().unwrap()).collect();
+            assert!(picks.iter().all(|n| (low..=high).contains(n)), "{range}: {picks:?}");
+            assert!(picks.iter().any(|n| n.fract() != 0.0 && *n != low), "{range}: {picks:?}");
+        }
     }
 
     #[test]

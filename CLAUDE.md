@@ -15,7 +15,7 @@ cargo fmt                                    # max_width 120, see rustfmt.toml
 ```
 
 - Unit tests run on any OS. A normal build fails on purpose outside Windows (`compile_error!` in `src/main.rs`).
-- Off Windows, `ui.rs` and `input.rs` are not compiled at all, so passing tests there say nothing about them. Neither file has unit tests: only `tests/smoke.py` covers them.
+- Off Windows, `ui.rs` and `input.rs` are not compiled at all, so passing tests there say nothing about them. `ui.rs` has no unit tests: only `tests/smoke.py` covers it. Those in `input.rs` run only on Windows.
 - `smoke.py` needs a real Windows desktop and Python with tkinter. It moves the mouse and types, and fails if another rekey is open.
 - CI (`.github/workflows/build.yml`, `windows-latest`) runs tests, release build and smoke test, then uploads the exe. There is no lint or format step.
 

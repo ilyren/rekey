@@ -667,7 +667,8 @@ mod tests {
 
     #[test]
     fn variables() {
-        let text = "x=5 # five\nname = \"a # b\"\nrepeat 2\nx = x * 2\nend\nmove (x + 1) -x\ntype {name}: twenty";
+        let text =
+            "x=5 # five\nname = \"a # b\" # note\nrepeat 2\nx = x * 2\nend\nmove (x + 1) -x\ntype {name}: twenty";
         assert_eq!(play(text), ["Move(21, -20)", "Paste(\"a # b: twenty\")"]);
     }
 
@@ -780,6 +781,31 @@ mod tests {
         // Caps Lock acts as Ctrl here.
         let sent = play_with("remap capslock ctrl\non ctrl+x\nend", vec![Event::Hotkey(0)]).unwrap();
         assert_eq!(sent[2..4], ["Key(162, false)", "Key(162, true)"]);
+        // Remaps of other keys change nothing.
+        let sent = play_with("remap a b\non shift+x\nend", vec![Event::Hotkey(0)]).unwrap();
+        assert_eq!(sent[2..4], ["Key(160, false)", "Key(160, true)"]);
+    }
+
+    #[test]
+    fn modifiers_the_user_let_go_of_stay_up() {
+        // Nobody holds Ctrl or F1. Only the keys before the last one were let through, so only those are released.
+        for text in ["on ctrl+x\nend", "remap f1 ctrl\non ctrl+x\nend", "on ctrl+shift\nend"] {
+            let sent = play_with(text, vec![Event::Hotkey(0)]).unwrap();
+            assert_eq!(sent, ["Key(232, true)", "Key(232, false)", "Key(162, false)"], "{text}");
+        }
+    }
+
+    #[test]
+    fn held_asks_for_the_keys_of_the_user() {
+        assert_eq!(play("move held(5) held(6)"), ["Move(1, 0)"]);
+    }
+
+    #[test]
+    fn nothing_after_bad_input_is_read() {
+        let (sender, receiver) = channel();
+        read_input("foo\ntype a\n".as_bytes(), sender);
+        let events: Vec<Event> = receiver.iter().collect();
+        assert!(matches!(&events[..], [Event::Error(_)]), "{}", events.len());
     }
 
     /// Runs a script with input that arrived before it started.
@@ -802,6 +828,8 @@ mod tests {
         for (input, error) in [
             ("type a\nfoo\ntype b", "Input line 2: can't understand 'foo'"),
             ("on x\nend", "Input line 2: 'on', 'remap' and 'function' only work in the script itself"),
+            ("remap a b", "Input line 1: 'on', 'remap' and 'function' only work in the script itself"),
+            ("function f()\nend", "Input line 2: 'on', 'remap' and 'function' only work in the script itself"),
             (
                 "if held(a)\nend",
                 "Input line 1: 'held' only works in the script itself. Input can call a function that uses it",
@@ -874,6 +902,8 @@ mod tests {
     #[test]
     fn a_long_stall_does_not_swallow_the_next_wait() {
         assert!(time("move 1 1\nwait 30", 100) >= 130);
+        // Above 100 ms, catching up may shorten a wait.
+        assert!(time("move 1 1\nwait 200", 150) >= 350);
     }
 
     #[test]
