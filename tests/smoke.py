@@ -74,8 +74,8 @@ def type_into_text_box(text):
 # The snowman has no key, so it has to arrive as a plain character.
 typed, codes = type_into_text_box("aB 2255!\u2603")
 assert typed == "aB 2255!\u2603", (typed, codes)
-# Real keys: A, B, space, 2, 2, 5, 5, 1. Plain characters would all have code 231.
-assert [c for c in codes if c not in (16, 160, 231)] == [65, 66, 32, 50, 50, 53, 53, 49], codes
+# Real keys: A, Shift, B, space, 2, 2, 5, 5, Shift, 1. A plain "a" would be 97, and need no Shift for "B".
+assert codes[:10] == [65, 16, 66, 32, 50, 50, 53, 53, 16, 49], codes
 
 # Hotkeys keep a script running, so this also checks that the hooks install. Only F10 would end it.
 try:
