@@ -1,6 +1,6 @@
 //! What the command line asks for.
 
-use crate::script::{ControlKeys, Key, key_name, parse_key};
+use crate::keys::{ControlKeys, Key, key_name, parse_key};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -19,6 +19,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
             Some("--play") => options.play = true,
             Some("--record-key") => options.keys.record = function_key("--record-key", args.next())?,
             Some("--stop-key") => options.keys.stop = function_key("--stop-key", args.next())?,
+            Some(option) if option.starts_with("--") => {
+                return Err(format!("unknown option '{option}'. There are --play, --record-key f7 and --stop-key f8"));
+            }
+            _ if options.path.is_some() => {
+                return Err(format!("can't open more than one script, such as {}", arg.display()));
+            }
             _ => options.path = Some(arg.into()),
         }
     }
@@ -53,6 +59,17 @@ mod tests {
         let expected = Options { play: true, path: Some("a.rekey".into()), keys };
         assert_eq!(parse_all(&["--record-key", "f7", "a.rekey", "--stop-key", "F8", "--play"]), Ok(expected));
         assert_eq!(parse_all(&[]), Ok(Options::default()));
+    }
+
+    #[test]
+    fn what_makes_no_sense_is_refused() {
+        for (args, error) in [
+            (["--stop-key=f8", "a.rekey"], "unknown option '--stop-key=f8'"),
+            (["a.rekey", "--help"], "unknown option '--help'"),
+            (["a.rekey", "b.rekey"], "can't open more than one script, such as b.rekey"),
+        ] {
+            assert!(parse_all(&args).unwrap_err().starts_with(error), "{args:?}");
+        }
     }
 
     #[test]

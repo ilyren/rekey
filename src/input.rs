@@ -1,9 +1,10 @@
 //! Sends input to Windows.
 
+use crate::keys::{EXT, Key};
 use crate::player::{Action, System};
-use crate::script::{EXT, Key};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -25,16 +26,24 @@ impl System for Windows {
     }
 
     fn key_for(&self, c: char) -> Option<(Key, bool)> {
-        key_for(c, layout())
+        key_for(c, layout(), caps_lock())
     }
 
     fn is_held(&self, key: Key) -> bool {
         HELD[usize::from(key)].load(Ordering::Relaxed)
     }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep(&mut self, time: Duration) {
+        std::thread::sleep(time);
+    }
 }
 
 /// The key that types this character, and whether it needs Shift.
-fn key_for(c: char, layout: HKL) -> Option<(Key, bool)> {
+fn key_for(c: char, layout: HKL, caps: bool) -> Option<(Key, bool)> {
     let wanted = u16::try_from(u32::from(c)).ok()?;
     let found = unsafe { VkKeyScanExW(wanted, layout) };
     let (vk, modifiers) = (found as u16 & 0xFF, found >> 8);
@@ -45,7 +54,8 @@ fn key_for(c: char, layout: HKL) -> Option<(Key, bool)> {
     // Make sure it types that character: Caps Lock turns Shift around, and dead keys type nothing yet.
     let shift = modifiers == 1;
     let types = |&shift: &bool| {
-        let (len, text) = translate(vk, unsafe { MapVirtualKeyW(vk.into(), MAPVK_VK_TO_VSC) }, shift, false, layout);
+        let (len, text) =
+            translate(vk, unsafe { MapVirtualKeyW(vk.into(), MAPVK_VK_TO_VSC) }, shift, false, caps, layout);
         len == 1 && text[0] == wanted
     };
     [shift, !shift].into_iter().find(types).map(|shift| (vk, shift))
@@ -56,16 +66,24 @@ pub fn layout() -> HKL {
     unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), null_mut())) }
 }
 
+/// Whether Caps Lock is on.
+pub fn caps_lock() -> bool {
+    let read = || unsafe { GetKeyState(VK_CAPITAL.into()) } & 1 != 0;
+    // Windows keeps the state per thread, and only updates it when the thread reads key messages. Ours don't get any
+    // while another program has the focus, but a new thread starts with the current state.
+    std::thread::Builder::new().spawn(read).ok().and_then(|thread| thread.join().ok()).unwrap_or_else(read)
+}
+
 /// What a key types in this layout: the number of UTF-16 units, negative for a dead key, and the text.
-pub fn translate(vk: u16, scan: u32, shift: bool, altgr: bool, layout: HKL) -> (i32, [u16; 8]) {
+pub fn translate(vk: u16, scan: u32, shift: bool, altgr: bool, caps: bool, layout: HKL) -> (i32, [u16; 8]) {
     const DONT_CHANGE_KEYBOARD_STATE: u32 = 4;
     let mut state = [0u8; 256];
     for (vk, down) in [(VK_SHIFT, shift), (VK_CONTROL, altgr), (VK_MENU, altgr)] {
         state[vk as usize] = if down { 0x80 } else { 0 };
     }
+    state[VK_CAPITAL as usize] = caps.into();
     let mut text = [0u16; 8];
     let len = unsafe {
-        state[VK_CAPITAL as usize] = GetKeyState(VK_CAPITAL.into()) as u8 & 1;
         let (state, size) = (state.as_ptr(), text.len() as i32);
         ToUnicodeEx(vk.into(), scan, state, text.as_mut_ptr(), size, DONT_CHANGE_KEYBOARD_STATE, layout)
     };
@@ -81,10 +99,10 @@ pub fn send(action: Action) -> Result<(), String> {
         Action::HScroll(delta) => send_inputs(&[mouse(0, 0, delta as u32, MOUSEEVENTF_HWHEEL)]),
         // All in one call: the fastest way, and other input can't get in between.
         Action::Type(text) => {
-            let layout = layout();
+            let (layout, caps) = (layout(), caps_lock());
             let mut inputs = Vec::new();
             for c in text.chars() {
-                match key_for(c, layout) {
+                match key_for(c, layout, caps) {
                     Some((key, true)) => inputs.extend(
                         [(VK_LSHIFT, true), (key, true), (key, false), (VK_LSHIFT, false)]
                             .map(|(k, d)| key_input(k, d)),
@@ -243,11 +261,12 @@ mod tests {
     fn letters_have_a_key_and_symbols_do_not() {
         let layout = unsafe { GetKeyboardLayout(0) };
         // Caps Lock turns Shift around.
-        let caps = unsafe { GetKeyState(VK_CAPITAL.into()) } & 1 != 0;
-        assert_eq!(key_for('e', layout), Some((0x45, caps)));
-        assert_eq!(key_for('E', layout), Some((0x45, !caps)));
-        assert_eq!(key_for('\u{2603}', layout), None);
-        assert_eq!(key_for('\u{1F600}', layout), None);
+        for caps in [false, true] {
+            assert_eq!(key_for('e', layout, caps), Some((0x45, caps)));
+            assert_eq!(key_for('E', layout, caps), Some((0x45, !caps)));
+            assert_eq!(key_for('\u{2603}', layout, caps), None);
+            assert_eq!(key_for('\u{1F600}', layout, caps), None);
+        }
     }
 
     #[test]

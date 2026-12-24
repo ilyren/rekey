@@ -12,7 +12,9 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --release --locked
       - run: python tests/smoke.py target/release/rekey.exe
+      # Not for pull requests, so nobody downloads an exe built from unreviewed code.
       - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push'
         with:
           name: rekey
           path: target/release/rekey.exe

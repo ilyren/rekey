@@ -2,6 +2,7 @@
 
 import ctypes
 import ctypes.wintypes
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,8 +15,8 @@ user32 = ctypes.windll.user32
 user32.SetProcessDPIAware()
 
 
-def play(commands, script=None, timeout=20, options=()):
-    args = [sys.argv[1], "--play", *map(str, options)]
+def play(commands, script=None, timeout=20, options=(), exe=sys.argv[1]):
+    args = [str(exe), "--play", *map(str, options)]
     if script is not None:
         path = Path(tempfile.mkdtemp()) / "test.rekey"
         path.write_text(script, encoding="utf-8")
@@ -80,11 +81,29 @@ assert typed == "aB 2255!\u2603", (typed, codes)
 # Real keys: A, Shift, B, space, 2, 2, 5, 5, Shift, 1. A plain "a" would be 97, and need no Shift for "B".
 assert codes[:10] == [65, 16, 66, 32, 50, 50, 53, 53, 16, 49], codes
 
+# Caps Lock changes while the script runs, and must not turn the letters around.
+typed, codes = run_in_text_box("type a\npress capslock\nwait 200\ntype aB\npress capslock\nwait 200\ntype aB")
+assert typed == "aaBaB", (typed, codes)
+
 # Long text arrives complete and in order, although it is all sent at once.
 text = "aB 2255!\u2603#" * 100
 for command in ("type(0 0)", "paste"):
     typed, _ = run_in_text_box(f"{command} {text}")
     assert typed == text, (command, typed)
+
+# F10 stops a script that holds Shift, and Shift is released.
+F10, KEY_UP, LEFT_SHIFT = 0x79, 2, 0xA0
+stop = threading.Timer(3, lambda: [user32.keybd_event(F10, 0, flags, 0) for flags in (0, KEY_UP)])
+stop.start()
+check(play("", "down shift\nrepeat\nwait 10\nend"), 0)
+assert not user32.GetAsyncKeyState(LEFT_SHIFT) & 0x8000, "Shift is still down"
+
+# DLLs next to the exe are ignored. These aren't even valid, so loading one would fail.
+downloads = Path(tempfile.mkdtemp())
+exe = shutil.copy(sys.argv[1], downloads)
+for name in ("dwmapi.dll", "uxtheme.dll"):
+    (downloads / name).write_text("planted")
+check(play("move 75 75\n", exe=exe), 0, (75, 75))
 
 # Hotkeys keep a script running, so this also checks that the hooks install. Only F10 would end it.
 try:
@@ -111,6 +130,11 @@ check(play("", options=["--stop-key", "q"]), 1, error="--stop-key needs a functi
 utf16 = Path(tempfile.mkdtemp()) / "utf16.rekey"
 utf16.write_text("wait 1", encoding="utf-16")
 check(play("", options=[utf16]), 1, error="it isn't UTF-8 text")
+nul = Path(tempfile.mkdtemp()) / "nul.rekey"
+nul.write_bytes(b"wait 1\0wait 2")
+check(play("", options=[nul]), 1, error="it isn't a text file")
+check(play("", options=["--stop-key=f8"]), 1, error="unknown option")
+check(play("press f10\n"), 1, error="f10 stops scripts")
 # build.rs writes the icon resource by hand. This counts the icons in the exe.
 assert ctypes.windll.shell32.ExtractIconExW(str(Path(sys.argv[1]).resolve()), -1, None, None, 0) == 1
 check(play("jump\n"), 1, error="Input line 1: can't understand 'jump'")

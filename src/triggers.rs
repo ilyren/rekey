@@ -1,6 +1,7 @@
 //! Decides what a real key press does while a script with hotkeys or remaps runs.
 
-use crate::script::{Key, Script, is_modifier};
+use crate::keys::{Key, is_modifier, is_mouse};
+use crate::script::Script;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, PartialEq)]
@@ -13,10 +14,20 @@ pub enum Reaction {
     Run(usize),
 }
 
+#[derive(Debug, PartialEq)]
+pub struct Needs {
+    /// Watch the mouse too, not only the keyboard.
+    pub mouse: bool,
+    /// Hotkeys and remaps keep a script running after its main part. `held` alone must not.
+    pub keep_running: bool,
+}
+
 pub struct Triggers {
     remaps: HashMap<Key, Key>,
     /// Keys, and whether other modifiers may be held.
     hotkeys: Vec<(Vec<Key>, bool)>,
+    /// Keys that `held` asks for.
+    asked: Vec<Key>,
     // shortcut: goes stale if a key is released on the lock screen, fixed by tapping that key again
     held: HashSet<Key>,
     blocked: HashSet<Key>,
@@ -27,17 +38,18 @@ impl Triggers {
         Triggers {
             remaps: script.remaps.iter().copied().collect(),
             hotkeys: script.hotkeys.iter().map(|h| (h.keys.clone(), h.any_modifiers)).collect(),
+            asked: script.held_keys.clone(),
             held: HashSet::new(),
             blocked: HashSet::new(),
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.remaps.is_empty() && self.hotkeys.is_empty()
-    }
-
-    pub fn use_mouse(&self) -> bool {
-        self.remaps.keys().chain(self.hotkeys.iter().flat_map(|h| &h.0)).any(|&key| key <= 6)
+    /// `None` if the script doesn't care about real input, so nothing has to watch it.
+    pub fn needs(&self) -> Option<Needs> {
+        let keep_running = !self.remaps.is_empty() || !self.hotkeys.is_empty();
+        let mut keys = self.remaps.keys().chain(self.hotkeys.iter().flat_map(|h| &h.0)).chain(&self.asked);
+        let mouse = keys.any(|&key| is_mouse(key));
+        (keep_running || !self.asked.is_empty()).then_some(Needs { mouse, keep_running })
     }
 
     pub fn key_event(&mut self, key: Key, down: bool) -> Reaction {
@@ -85,9 +97,9 @@ impl Triggers {
 mod tests {
     use super::Reaction::*;
     use super::*;
+    use crate::keys::{CTRL, SHIFT};
     use crate::script::parse;
 
-    const CTRL: Key = 0xA2;
     const CAPS: Key = 0x14;
     const X: Key = 0x58;
 
@@ -111,7 +123,7 @@ mod tests {
         assert_eq!(t.key_event(CTRL, true), Pass);
         assert_eq!(t.key_event(X, true), Run(1));
         t.key_event(X, false);
-        t.key_event(0xA0, true);
+        t.key_event(SHIFT, true);
         assert_eq!(t.key_event(X, true), Pass);
         assert_eq!(t.key_event(X, false), Pass);
     }
@@ -119,13 +131,13 @@ mod tests {
     #[test]
     fn a_star_allows_other_modifiers() {
         let mut t = triggers("on x\nend\non *x\nend\non *ctrl+x\nend");
-        let mut press_x = |t: &mut Triggers| {
+        let press_x = |t: &mut Triggers| {
             let reaction = t.key_event(X, true);
             t.key_event(X, false);
             reaction
         };
         assert_eq!(press_x(&mut t), Run(0));
-        t.key_event(0xA0, true);
+        t.key_event(SHIFT, true);
         assert_eq!(press_x(&mut t), Run(1));
         t.key_event(CTRL, true);
         assert_eq!(press_x(&mut t), Run(2));
@@ -144,16 +156,19 @@ mod tests {
 
     #[test]
     fn hooks_are_only_needed_for_what_the_script_uses() {
-        // Script, whether it has no triggers, and whether one of them is a mouse button.
-        for (text, empty, mouse) in [
-            ("type a", true, false),
-            ("on x\nend", false, false),
-            ("remap a b", false, false),
-            ("on ctrl+mouse5\nend", false, true),
-            ("remap mouseleft a", false, true),
+        // Script, whether it uses a mouse button, and whether it goes on after its main part.
+        for (text, needs) in [
+            ("type a", None),
+            ("on x\nend", Some((false, true))),
+            ("remap a b", Some((false, true))),
+            ("on ctrl+mouse5\nend", Some((true, true))),
+            ("remap mouseleft a", Some((true, true))),
+            ("x = held(a)", Some((false, false))),
+            ("x = held(mouse4)", Some((true, false))),
+            ("on x\nmove held(mouse4) 0\nend", Some((true, true))),
         ] {
-            let t = triggers(text);
-            assert_eq!((t.is_empty(), t.use_mouse()), (empty, mouse), "{text}");
+            let needs = needs.map(|(mouse, keep_running)| Needs { mouse, keep_running });
+            assert_eq!(triggers(text).needs(), needs, "{text}");
         }
     }
 }

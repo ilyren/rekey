@@ -15,7 +15,7 @@ cargo fmt                                    # max_width 120, see rustfmt.toml
 ```
 
 - Unit tests run on any OS. A normal build fails on purpose outside Windows (`compile_error!` in `src/main.rs`).
-- Off Windows, `ui.rs` and `input.rs` are not compiled at all, so passing tests there say nothing about them. `ui.rs` has no unit tests: only `tests/smoke.py` covers it. Those in `input.rs` run only on Windows.
+- Off Windows, `ui/` and `input.rs` are not compiled at all, so passing tests there say nothing about them. `cargo check --all-targets --target x86_64-pc-windows-msvc` type-checks them anywhere. `ui/` has no unit tests: only `tests/smoke.py` covers it. Those in `input.rs` run only on Windows.
 - `smoke.py` needs a real Windows desktop and Python with tkinter. It moves the mouse and types, and fails if another rekey is open.
 - CI (`.github/workflows/build.yml`, `windows-latest`) runs tests, release build and smoke test, then uploads the exe. There is no lint or format step.
 
@@ -23,12 +23,14 @@ cargo fmt                                    # max_width 120, see rustfmt.toml
 
 Two paths meet at the script text in the window:
 
-- **Record:** hooks in `ui.rs` -> `Recorder` (`recorder.rs`) -> script text. `finish(exact)` either writes every event or tidies them: taps to `press`, typing to `type`, paths to glides, then `fold_repeats`.
+- **Record:** hooks in `ui/session.rs` -> `Recorder` (`recorder.rs`) -> script text. `finish(exact)` either writes every event or tidies them: taps to `press`, typing to `type`, paths to glides, then `fold_repeats`.
 - **Play:** text -> `script::parse` -> `Script` -> `Player` (`player.rs`) -> `System::send` (`input.rs`) -> `SendInput`.
 
-Everything that touches Windows is in `ui.rs` and `input.rs`. `player.rs` reaches it only through the `System` trait, which its tests replace with `Fake`. Put logic in the portable files so it can be tested.
+Everything that touches Windows is in `ui/` and `input.rs`. `player.rs` reaches it only through the `System` trait, which its tests replace with `Fake`. Time goes through it too, so tests run on a virtual clock. Put logic in the portable files so it can be tested.
 
-**Threads.** The UI thread owns the window, the F9/F10 hotkeys and the low-level hooks. The player runs on its own thread with a 64 MB stack (script functions recurse on the native stack). They share the `STOP` flag and an `mpsc` channel of `player::Event` (hotkey, stdin input, error). With `--play`, a third thread runs `read_input` on stdin. `WM_PLAY_DONE` tells the UI thread that the player has ended.
+**Window.** `ui/mod.rs` has the message loop, `session.rs` recording and playing, `document.rs` the script and its file, `controls.rs` what is in the window, `theme.rs` dark mode. `Session` is idle, recording or playing, and what it owns (hooks, extra hotkeys, raw mouse input) is released when it is dropped. Never call `SendInput` or show a dialog while `SESSION` is borrowed: the hooks borrow it too.
+
+**Threads.** The UI thread owns the window, the F9/F10 hotkeys and the low-level hooks. The player runs on its own thread with a 256 MB stack (script functions recurse on the native stack). They share the `STOP` flag and an `mpsc` channel of `player::Event` (hotkey, stdin input, error). With `--play`, a third thread runs `read_input` on stdin. `WM_PLAY_DONE` tells the UI thread that the player has ended.
 
 **The channel decides how long a script lives.** The player keeps listening after the main part for as long as a sender exists. `Listening.events` is therefore `None` for scripts that only use `held`, which must not keep them running.
 
@@ -36,15 +38,14 @@ Everything that touches Windows is in `ui.rs` and `input.rs`. `player.rs` reache
 
 **Parsing.** `Parser::feed` works line by line, so stdin and files share it. Commands are matched in `feed`, expressions in `expr.rs`. `Parser::watch` collects calls and `held` keys from each expression, so new places that hold an expression have to go through it (`self.expr` does). `parse` checks calls and hotkey/remap conflicts at the end.
 
-**Keys** are Windows virtual-key codes plus `EXT` (0x100) for extended keys. Mouse buttons are keys too, with codes up to 6.
+**Keys** (`keys.rs`) are Windows virtual-key codes plus `EXT` (0x100) for extended keys. Mouse buttons are keys too, with codes up to 6.
 
 ## Rules that are easy to break
 
-- F9/F10 are only the defaults (`--record-key`, `--stop-key`, see `options.rs`). Code and messages take the keys from `script::control_keys()`.
-- Nothing plays without the stop key registered, and the two control keys can't be hotkeys, remapped or used in `held` (`check_trigger`).
+- F9/F10 are only the defaults (`--record-key`, `--stop-key`, see `options.rs`). Code and messages take the keys from `keys::control_keys()`.
+- Nothing plays without the stop key registered, and the two control keys can't be hotkeys, remapped or used in `held` (`check_trigger`). Scripts can't press the stop key (`check_send`).
 - Keys that are held are released however a script ends: `Player::play` for the script's own, `stop_listening` for remaps.
 - Lateness may shorten only waits above 100 ms and glides. Holds, gaps and short waits always last their full time, because games miss brief ones (`Player::sleep`).
-- `CHARACTER_MS` and `PRESS_MS` in `recorder.rs` mirror `HOLD_MS` and `GAP_MS` in `player.rs`. Change them together, or recordings drift.
 - `F10` and window closing set `STOP`. New loops and long operations in the player have to check it.
 
 ## Changing the language

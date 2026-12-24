@@ -1,6 +1,6 @@
 //! Values and expressions: numbers, text, variables, math, comparisons and ranges.
 
-use crate::script::{Key, check_trigger, parse_key};
+use crate::keys::{Key, check_trigger, parse_key};
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::fmt;
@@ -57,6 +57,8 @@ pub enum Expr {
     Neg(Box<Expr>),
     Not(Box<Expr>),
     Op(&'static str, Box<Expr>, Box<Expr>),
+    /// Joined as text.
+    Template(Vec<Expr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -76,6 +78,11 @@ const SYMBOLS: [&str; 15] = ["..", "==", "!=", "<=", ">=", "<", ">", "+", "-", "
 const LEVELS: [&[&str]; 6] =
     [&["or"], &["and"], &["==", "!=", "<=", ">=", "<", ">", "in"], &[".."], &["+", "-"], &["*", "/", "%"]];
 const COMPARE: usize = 2;
+
+// Expressions are worked through recursively, so these keep them from overflowing the stack.
+const MAX_TOKENS: usize = 1000;
+const MAX_DEPTH: usize = 50;
+const TOO_LONG: &str = "this calculation is too long. Split it up with variables";
 
 pub fn is_name(s: &str) -> bool {
     let reserved = ["and", "or", "not", "in", "true", "false"];
@@ -124,21 +131,34 @@ fn tokenize(mut s: &str) -> Result<Vec<Token<'_>>, String> {
     }
 }
 
-struct Tokens<'a>(std::iter::Peekable<std::vec::IntoIter<Token<'a>>>);
+struct Tokens<'a> {
+    rest: std::iter::Peekable<std::vec::IntoIter<Token<'a>>>,
+    depth: usize,
+}
 
 impl Tokens<'_> {
     /// Takes the next token if it is one of these operators.
     fn take(&mut self, ops: &[&'static str]) -> Option<&'static str> {
-        let (Token::Name(next) | Token::Symbol(next)) = *self.0.peek()? else { return None };
+        let (Token::Name(next) | Token::Symbol(next)) = *self.rest.peek()? else { return None };
         let op = ops.iter().find(|&&op| op == next)?;
-        self.0.next();
+        self.rest.next();
         Some(op)
     }
 
+    fn deeper(&mut self, parse: impl FnOnce(&mut Self) -> Result<Expr, String>) -> Result<Expr, String> {
+        if self.depth == MAX_DEPTH {
+            return Err(TOO_LONG.into());
+        }
+        self.depth += 1;
+        let expr = parse(self);
+        self.depth -= 1;
+        expr
+    }
+
     fn binary(&mut self, level: usize) -> Result<Expr, String> {
-        let Some(ops) = LEVELS.get(level) else { return self.unary() };
+        let Some(ops) = LEVELS.get(level) else { return self.deeper(Self::unary) };
         if level == COMPARE && self.take(&["not"]).is_some() {
-            return Ok(Expr::Not(Box::new(self.binary(level)?)));
+            return Ok(Expr::Not(Box::new(self.deeper(|t| t.binary(level))?)));
         }
         let mut left = self.binary(level + 1)?;
         while let Some(op) = self.take(ops) {
@@ -173,13 +193,13 @@ impl Tokens<'_> {
 
     fn unary(&mut self) -> Result<Expr, String> {
         if self.take(&["-"]).is_some() {
-            return Ok(Expr::Neg(Box::new(self.unary()?)));
+            return Ok(Expr::Neg(Box::new(self.deeper(Self::unary)?)));
         }
         if self.take(&["("]).is_some() {
             let inner = self.binary(0)?;
             return self.take(&[")"]).map(|_| inner).ok_or("missing ')'".into());
         }
-        match self.0.next() {
+        match self.rest.next() {
             Some(Token::Num(n)) => Ok(Expr::Value(Value::Num(n))),
             Some(Token::Text(s)) => Ok(Expr::Value(Value::Text(s.into()))),
             Some(Token::Held(key)) => Ok(Expr::Held(key)),
@@ -197,9 +217,13 @@ impl Tokens<'_> {
 
 impl Expr {
     pub fn parse(s: &str) -> Result<Expr, String> {
-        let mut tokens = Tokens(tokenize(s)?.into_iter().peekable());
+        let tokens = tokenize(s)?;
+        if tokens.len() > MAX_TOKENS {
+            return Err(TOO_LONG.into());
+        }
+        let mut tokens = Tokens { rest: tokens.into_iter().peekable(), depth: 0 };
         let expr = tokens.binary(0)?;
-        match tokens.0.next() {
+        match tokens.rest.next() {
             None => Ok(expr),
             Some(_) => Err(format!("can't understand '{}'", s.trim())),
         }
@@ -208,25 +232,21 @@ impl Expr {
     /// Text with {expressions} in it. "{{" is a plain "{".
     pub fn parse_template(mut s: &str) -> Result<Expr, String> {
         let text = |s: &str| Expr::Value(Value::Text(s.into()));
-        let mut all = text("");
-        let mut add = |part| {
-            let before = std::mem::replace(&mut all, text(""));
-            all = Expr::Op("+", Box::new(before), Box::new(part));
-        };
+        let mut parts = Vec::new();
         while let Some(i) = s.find('{') {
-            add(text(&s[..i]));
+            parts.push(text(&s[..i]));
             s = &s[i + 1..];
             if let Some(rest) = s.strip_prefix('{') {
-                add(text("{"));
+                parts.push(text("{"));
                 s = rest;
             } else {
                 let (inner, rest) = s.split_once('}').ok_or("'{' without '}'. Write {{ to type a {")?;
-                add(Expr::parse(inner)?);
+                parts.push(Expr::parse(inner)?);
                 s = rest;
             }
         }
-        add(text(s));
-        Ok(all)
+        parts.push(text(s));
+        Ok(Expr::Template(parts))
     }
 
     /// Shows this expression and every one inside it to `f`.
@@ -235,7 +255,7 @@ impl Expr {
         match self {
             Expr::Neg(e) | Expr::Not(e) => e.visit(f),
             Expr::Op(_, a, b) => [a, b].iter().for_each(|e| e.visit(f)),
-            Expr::Call(_, args) => args.iter().for_each(|e| e.visit(f)),
+            Expr::Call(_, parts) | Expr::Template(parts) => parts.iter().for_each(|e| e.visit(f)),
             Expr::Value(_) | Expr::Var(_) | Expr::Held(_) => {}
         }
     }
@@ -252,7 +272,7 @@ impl Expr {
     }
 
     pub fn eval(&self, context: &mut dyn Context) -> Result<Value, String> {
-        let (op, a, b) = match self {
+        match self {
             Expr::Value(v) => return Ok(v.clone()),
             Expr::Var(name) => {
                 return context.var(name).ok_or_else(|| format!("unknown variable '{name}'"));
@@ -264,13 +284,15 @@ impl Expr {
             Expr::Held(key) => return Ok(truth(context.is_held(*key))),
             Expr::Neg(e) => return Ok(Value::Num(-e.eval(context)?.num()?)),
             Expr::Not(e) => return Ok(truth(!e.eval(context)?.is_true())),
-            Expr::Op(op, a, b) => (*op, a, b),
-        };
-        match op {
-            "and" => return Ok(truth(a.eval(context)?.is_true() && b.eval(context)?.is_true())),
-            "or" => return Ok(truth(a.eval(context)?.is_true() || b.eval(context)?.is_true())),
+            Expr::Template(parts) => {
+                let mut all = String::new();
+                for part in parts {
+                    all += &part.eval(context)?.to_string();
+                }
+                return Ok(Value::Text(all));
+            }
             // A range used as a value picks a random number from it.
-            ".." => {
+            Expr::Op("..", ..) => {
                 let (low, high) = self.range(context)?;
                 let whole = low.fract() == 0.0 && high.fract() == 0.0;
                 return Ok(Value::Num(if whole {
@@ -279,33 +301,51 @@ impl Expr {
                     low + random() * (high - low)
                 }));
             }
-            "in" => {
-                let (n, (low, high)) = (a.eval(context)?.num()?, b.range(context)?);
-                return Ok(truth(low <= n && n <= high));
-            }
-            _ => {}
+            Expr::Op(..) => {}
         }
-        let (a, b) = (a.eval(context)?, b.eval(context)?);
-        match (op, &a, &b) {
-            ("==", ..) => return Ok(truth(a == b)),
-            ("!=", ..) => return Ok(truth(a != b)),
-            ("+", Value::Text(_), _) | ("+", _, Value::Text(_)) => return Ok(Value::Text(format!("{a}{b}"))),
-            _ => {}
+        // 1 + 2 + 3 is (1 + 2) + 3. Going through it in a loop keeps long ones from filling the stack.
+        let (mut first, mut rest) = (self, Vec::new());
+        while let Expr::Op(op, a, b) = first
+            && *op != ".."
+        {
+            rest.push((*op, b));
+            first = a;
         }
-        let (a, b) = (a.num()?, b.num()?);
-        Ok(match op {
-            "<" => truth(a < b),
-            ">" => truth(a > b),
-            "<=" => truth(a <= b),
-            ">=" => truth(a >= b),
-            "+" => Value::Num(a + b),
-            "-" => Value::Num(a - b),
-            "*" => Value::Num(a * b),
-            _ if b == 0.0 => return Err("can't divide by zero".into()),
-            "/" => Value::Num(a / b),
-            _ => Value::Num(a.rem_euclid(b)),
-        })
+        let first = first.eval(context)?;
+        rest.into_iter().rev().try_fold(first, |a, (op, b)| operate(op, a, b, context))
     }
+}
+
+fn operate(op: &str, a: Value, b: &Expr, context: &mut dyn Context) -> Result<Value, String> {
+    match op {
+        "and" => return Ok(truth(a.is_true() && b.eval(context)?.is_true())),
+        "or" => return Ok(truth(a.is_true() || b.eval(context)?.is_true())),
+        "in" => {
+            let (n, (low, high)) = (a.num()?, b.range(context)?);
+            return Ok(truth(low <= n && n <= high));
+        }
+        _ => {}
+    }
+    let b = b.eval(context)?;
+    match (op, &a, &b) {
+        ("==", ..) => return Ok(truth(a == b)),
+        ("!=", ..) => return Ok(truth(a != b)),
+        ("+", Value::Text(_), _) | ("+", _, Value::Text(_)) => return Ok(Value::Text(format!("{a}{b}"))),
+        _ => {}
+    }
+    let (a, b) = (a.num()?, b.num()?);
+    Ok(match op {
+        "<" => truth(a < b),
+        ">" => truth(a > b),
+        "<=" => truth(a <= b),
+        ">=" => truth(a >= b),
+        "+" => Value::Num(a + b),
+        "-" => Value::Num(a - b),
+        "*" => Value::Num(a * b),
+        _ if b == 0.0 => return Err("can't divide by zero".into()),
+        "/" => Value::Num(a / b),
+        _ => Value::Num(a.rem_euclid(b)),
+    })
 }
 
 fn truth(b: bool) -> Value {
@@ -416,6 +456,26 @@ mod tests {
             assert!(picks.iter().all(|n| (low..=high).contains(n)), "{range}: {picks:?}");
             assert!(picks.iter().any(|n| n.fract() != 0.0 && *n != low), "{range}: {picks:?}");
         }
+    }
+
+    #[test]
+    fn endless_nesting_is_an_error() {
+        // On a stack as small as that of the window.
+        let check = || {
+            let deep = |open: &str, close: &str| format!("{}1{}", open.repeat(50_000), close.repeat(50_000));
+            for text in [deep("(", ")"), deep("-", ""), deep("not ", ""), deep("f(", ")"), deep("1 + ", "")] {
+                assert!(Expr::parse(&text).unwrap_err().contains("too long"));
+            }
+            assert!(Expr::parse(&format!("{}1{}", "(".repeat(49), ")".repeat(49))).is_ok());
+            // The longest calculation that is allowed.
+            let sum = Expr::parse(&format!("{}1", "1 + ".repeat(499))).unwrap();
+            assert_eq!(sum.eval(&mut Vars::new()), Ok(Value::Num(500.0)));
+            // Pasted JSON has braces everywhere, and that is fine.
+            let text = Expr::parse_template(&"{{".repeat(50_000)).unwrap();
+            text.visit(&mut |_| {});
+            assert_eq!(text.eval(&mut Vars::new()), Ok(Value::Text("{".repeat(50_000))));
+        };
+        std::thread::Builder::new().stack_size(1 << 20).spawn(check).unwrap().join().unwrap();
     }
 
     #[test]

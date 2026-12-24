@@ -1,8 +1,11 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod expr;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod files;
 #[cfg(windows)]
 mod input;
+mod keys;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod options;
 mod player;

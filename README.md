@@ -20,7 +20,7 @@ end
 
 ## Use
 
-1. Download `rekey.exe` from the latest run under [Actions](../../actions) (artifact `rekey`), or build it with `cargo build --release`.
+1. Download `rekey.exe` from the latest [build of main](../../actions/workflows/build.yml?query=branch%3Amain+event%3Apush) (artifact `rekey`), or build it with `cargo build --release`.
 2. Press **F9** to start recording and **F9** again to stop. The script appears in the window.
 3. Press **F10** to play it, and **F10** again to stop.
 4. Edit the script right in the window. **Save** and **Open** work with `.rekey` files.

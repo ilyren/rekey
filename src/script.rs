@@ -1,14 +1,10 @@
 //! The .rekey text format.
 
 use crate::expr::{Expr, Value, is_name};
+use crate::keys::{Key, check_send, check_trigger, key_name, parse_combo, parse_key};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::{replace, take};
-use std::sync::OnceLock;
-
-/// Windows virtual-key code, plus `EXT` for extended keys. Mouse buttons have VK codes too.
-pub type Key = u16;
-pub const EXT: Key = 0x100;
 
 #[derive(Debug, PartialEq)]
 pub enum Cmd {
@@ -55,45 +51,6 @@ const COMMANDS: &[&str] = &[
     "move", "moveby", "down", "up", "press", "type", "scroll", "hscroll", "wait", "repeat", "while", "for", "if",
     "else", "end", "on", "remap", "break", "function", "return", "paste", "timing",
 ];
-
-#[rustfmt::skip]
-const NAMES: &[(Key, &str)] = &[
-    (0x01, "mouseleft"), (0x02, "mouseright"), (0x04, "mousemiddle"), (0x05, "mouse4"), (0x06, "mouse5"),
-    (0xA2, "ctrl"), (0xA0, "shift"), (0xA4, "alt"), (0x15B, "win"),
-    (0x1A3, "rctrl"), (0x1A1, "rshift"), (0x1A5, "ralt"), (0x15C, "rwin"), (0x15D, "menu"),
-    (0x0D, "enter"), (0x1B, "esc"), (0x20, "space"), (0x09, "tab"), (0x08, "backspace"),
-    (0x12E, "delete"), (0x12D, "insert"), (0x124, "home"), (0x123, "end"), (0x121, "pageup"), (0x122, "pagedown"),
-    (0x125, "left"), (0x126, "up"), (0x127, "right"), (0x128, "down"),
-    (0x14, "capslock"), (0x190, "numlock"), (0x91, "scrolllock"), (0x12C, "printscreen"), (0x13, "pause"),
-    (0x6A, "numpadmultiply"), (0x6B, "numpadadd"), (0x6D, "numpadsubtract"), (0x6E, "numpaddecimal"),
-    (0x16F, "numpaddivide"), (0x10D, "numpadenter"),
-    // Named after the US layout. Other layouts have these codes on other keys.
-    (0xBA, "semicolon"), (0xBB, "equals"), (0xBC, "comma"), (0xBD, "minus"), (0xBE, "period"), (0xBF, "slash"),
-    (0xC0, "backtick"), (0xDB, "lbracket"), (0xDC, "backslash"), (0xDD, "rbracket"), (0xDE, "quote"), (0xE2, "intl"),
-    (0x1AD, "volumemute"), (0x1AE, "volumedown"), (0x1AF, "volumeup"),
-    (0x1B0, "medianext"), (0x1B1, "mediaprev"), (0x1B2, "mediastop"), (0x1B3, "mediaplay"),
-];
-
-pub fn is_modifier(key: Key) -> bool {
-    matches!(key & 0xFF, 0xA0..=0xA5 | 0x5B | 0x5C)
-}
-
-pub fn key_name(key: Key) -> String {
-    match key {
-        0x30..=0x39 | 0x41..=0x5A => (key as u8 as char).to_ascii_lowercase().to_string(),
-        0x60..=0x69 => format!("numpad{}", key - 0x60),
-        0x70..=0x87 => format!("f{}", key - 0x6F),
-        _ => match NAMES.iter().find(|n| n.0 == key) {
-            Some(n) => n.1.to_string(),
-            None => format!("0x{key:02x}"),
-        },
-    }
-}
-
-pub fn parse_key(name: &str) -> Result<Key, String> {
-    let name = name.to_lowercase();
-    (1..0x200).find(|&k| key_name(k) == name).ok_or_else(|| format!("unknown key '{name}'"))
-}
 
 /// Commands in order, each with the line it came from.
 pub type Block = Vec<(usize, Cmd)>;
@@ -179,8 +136,7 @@ impl Parser {
             return Ok(());
         }
         if let Some((name, value)) = line.split_once('=')
-            && is_name(name.trim_end())
-            && !COMMANDS.contains(&name.trim_end())
+            && is_free_name(name.trim_end())
             && !value.starts_with('=')
         {
             return self.push(Cmd::Set(name.trim_end().into(), self.expr(uncomment(value))?));
@@ -207,15 +163,15 @@ impl Parser {
                 self.push(if name == "move" { Cmd::Move(x, y, ms) } else { Cmd::MoveBy(x, y, ms) })
             }
             ("move" | "moveby", _) => Err(format!("{name} needs x and y. Put math in parentheses: {name} (x + 10) y")),
-            ("down", [key]) => self.push(Cmd::Down(parse_key(key)?)),
-            ("up", [key]) => self.push(Cmd::Up(parse_key(key)?)),
+            ("down", [key]) => self.push(Cmd::Down(parse_sent_key(key)?)),
+            ("up", [key]) => self.push(Cmd::Up(parse_sent_key(key)?)),
             ("type" | "press", _) if timing.next().is_some() || name == "press" && gap.is_some() => {
                 Err("write type(hold gap) or press(hold), in milliseconds: type(10 5) hello".into())
             }
             ("press", _) if code.contains('{') => {
                 self.push(Cmd::PressNamed(self.watch(Expr::parse_template(code)?), hold))
             }
-            ("press", [combo]) => self.push(Cmd::Press(parse_combo(combo)?, hold)),
+            ("press", [combo]) => self.push(Cmd::Press(parse_press(combo)?, hold)),
             ("on" | "remap" | "function", _) if !self.outer.is_empty() => {
                 Err(format!("'{name}' can't be inside another block. Is an 'end' missing?"))
             }
@@ -240,7 +196,7 @@ impl Parser {
                 if self.remaps.iter().any(|remap| remap.0 == from) {
                     return Err(format!("'{}' is already remapped", key_name(from)));
                 }
-                self.remaps.push((from, parse_key(to)?));
+                self.remaps.push((from, parse_sent_key(to)?));
                 Ok(())
             }
             ("function", _) => {
@@ -266,17 +222,19 @@ impl Parser {
             ("repeat", []) => self.open(Kind::Repeat(None)),
             ("repeat", _) => self.open(Kind::Repeat(Some(self.expr(code)?))),
             ("while", _) => self.open(Kind::While(self.expr(code)?)),
-            ("for", [name, "in", ..]) if is_name(name) && !COMMANDS.contains(name) => {
-                let range = self.expr(code.split_once(" in ").map_or("", |(_, range)| range))?;
+            ("for", _) => {
+                let (name, range) = parse_for(code).ok_or("'for' looks like this: for i in 1..10")?;
+                let range = self.expr(range)?;
                 if !range.is_range() {
                     return Err("'for' needs a range: for i in 1..10".into());
                 }
                 self.open(Kind::For(name.to_string(), range))
             }
-            ("for", _) => Err("'for' looks like this: for i in 1..10".into()),
             ("if", _) => self.open(Kind::If { done: vec![], condition: Some(self.expr(code)?) }),
             ("else", []) => self.next_branch(None),
-            ("else", ["if", ..]) => self.next_branch(Some(self.expr(&code["if".len()..])?)),
+            ("else", [word, ..]) if word.eq_ignore_ascii_case("if") => {
+                self.next_branch(Some(self.expr(&code["if".len()..])?))
+            }
             ("break", []) => {
                 let is_loop = |o: &Open| matches!(o.kind, Kind::Repeat(_) | Kind::While(_) | Kind::For(..));
                 if !self.outer.iter().any(is_loop) {
@@ -310,6 +268,8 @@ impl Parser {
         if !self.held_keys.borrow().is_empty() {
             return Err("'held' only works in the script itself. Input can call a function that uses it".into());
         }
+        // The player checks the calls of input when they run.
+        self.calls.get_mut().clear();
         let ready = self.outer.is_empty() && !self.cmds.is_empty();
         Ok(ready.then(|| take(&mut self.cmds)))
     }
@@ -374,8 +334,21 @@ impl Parser {
     }
 }
 
+/// Whether a variable can have this name. Commands work in any case, so no spelling of them is free.
+fn is_free_name(s: &str) -> bool {
+    is_name(s) && !COMMANDS.contains(&s.to_lowercase().as_str())
+}
+
 fn can_name_function(s: &str) -> bool {
-    s != "held" && is_name(s) && !COMMANDS.contains(&s.to_lowercase().as_str())
+    s != "held" && is_free_name(s)
+}
+
+/// The variable and the range in `i in 1..10`.
+fn parse_for(s: &str) -> Option<(&str, &str)> {
+    let (name, rest) = s.split_once(char::is_whitespace)?;
+    let rest = rest.trim_start();
+    let (word, range) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    (is_free_name(name) && word.eq_ignore_ascii_case("in")).then_some((name, range))
 }
 
 /// The name and parameters in `add(a, b)`.
@@ -385,45 +358,8 @@ fn parse_function(s: &str) -> Option<(String, Vec<String>)> {
     if params == [""] {
         params.clear();
     }
-    let valid = can_name_function(name.trim_end()) && params.iter().all(|p| is_name(p) && !COMMANDS.contains(p));
+    let valid = can_name_function(name.trim_end()) && params.iter().all(|p| is_free_name(p));
     valid.then(|| (name.trim_end().into(), params.into_iter().map(String::from).collect()))
-}
-
-pub fn parse_combo(s: &str) -> Result<Vec<Key>, String> {
-    s.split('+').map(parse_key).collect()
-}
-
-/// The global hotkeys of rekey itself. The stop key also starts playing.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ControlKeys {
-    pub record: Key,
-    pub stop: Key,
-}
-
-impl Default for ControlKeys {
-    fn default() -> Self {
-        ControlKeys { record: 0x78, stop: 0x79 }
-    }
-}
-
-impl ControlKeys {
-    fn check_trigger(self, key: Key) -> Result<(), String> {
-        if key == self.record || key == self.stop {
-            return Err(format!("{} controls rekey, so scripts can't take it over", key_name(key)));
-        }
-        Ok(())
-    }
-}
-
-/// Set once at the start, before anything is parsed.
-pub static CONTROL_KEYS: OnceLock<ControlKeys> = OnceLock::new();
-
-pub fn control_keys() -> ControlKeys {
-    CONTROL_KEYS.get().copied().unwrap_or_default()
-}
-
-pub fn check_trigger(key: Key) -> Result<(), String> {
-    control_keys().check_trigger(key)
 }
 
 /// Cuts off a trailing comment.
@@ -469,6 +405,18 @@ fn split_args(s: &str) -> Vec<&str> {
     split.filter(|arg| !arg.is_empty()).collect()
 }
 
+/// A key for scripts to press.
+fn parse_sent_key(name: &str) -> Result<Key, String> {
+    let key = parse_key(name)?;
+    check_send(key)?;
+    Ok(key)
+}
+
+/// Keys for `press`.
+pub fn parse_press(combo: &str) -> Result<Vec<Key>, String> {
+    combo.split('+').map(parse_sent_key).collect()
+}
+
 pub fn parse(text: &str) -> Result<Script, String> {
     let mut parser = Parser::default();
     for line in text.lines() {
@@ -499,6 +447,7 @@ pub fn error_line(error: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::NAMES;
 
     #[test]
     fn everything_is_documented() {
@@ -506,18 +455,6 @@ mod tests {
         for name in COMMANDS.iter().chain(NAMES.iter().map(|(_, name)| name)) {
             assert!(docs.contains(&format!("`{name}`")) || docs.contains(&format!("`{name} ")), "{name}");
         }
-    }
-
-    #[test]
-    fn every_key_name_parses_back_to_its_key() {
-        for key in 1..0x200 {
-            assert_eq!(parse_key(&key_name(key)), Ok(key));
-        }
-    }
-
-    #[test]
-    fn numpad_digits_have_readable_names() {
-        assert_eq!((key_name(0x60), key_name(0x69)), ("numpad0".into(), "numpad9".into()));
     }
 
     #[test]
@@ -529,33 +466,28 @@ mod tests {
     }
 
     #[test]
-    fn chosen_control_keys_replace_the_defaults() {
-        // The keys can be set only once per process, so this test runs itself again in a new one.
-        const CHILD: &str = "REKEY_TEST_CONTROL_KEYS";
-        if std::env::var_os(CHILD).is_some() {
-            CONTROL_KEYS.set(ControlKeys { record: 0x76, stop: 0x77 }).unwrap();
-            assert!(parse("on f8\nend").is_err());
-            assert!(parse("on f10\nend").is_ok());
-            return;
+    fn input_does_not_pile_up() {
+        let mut parser = Parser::default();
+        for _ in 0..3 {
+            parser.feed("click(20)").unwrap();
+            assert_eq!(parser.take_ready().unwrap().unwrap().len(), 1);
         }
-        let name = "script::tests::chosen_control_keys_replace_the_defaults";
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-        let output = child.args(["--exact", name]).env(CHILD, "1").output().unwrap();
-        let text = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success() && text.contains("1 passed"), "{text}");
+        assert!(parser.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn commands_are_recognized_in_any_case() {
+        for text in ["IF 0\nELSE IF 1\nELSE\nEND", "FOR i IN 1..3\nEND", "for i\tin\t1..3\nend"] {
+            assert!(parse(text).is_ok(), "{text}: {:?}", parse(text).err());
+        }
+        for text in ["Wait = 5", "for Wait in 1..3\nend", "function f(Wait)\nend"] {
+            assert!(parse(text).is_err(), "{text}");
+        }
     }
 
     #[test]
     fn a_hotkey_can_use_swapped_modifiers() {
         assert!(parse("remap capslock ctrl\nremap ctrl capslock\non ctrl+x\nend").is_ok());
-    }
-
-    #[test]
-    fn only_the_chosen_control_keys_are_off_limits() {
-        let keys = ControlKeys { record: 0x76, stop: 0x77 };
-        assert_eq!(keys.check_trigger(0x77), Err("f8 controls rekey, so scripts can't take it over".into()));
-        assert!(keys.check_trigger(0x76).is_err());
-        assert!(keys.check_trigger(0x78).is_ok() && keys.check_trigger(0x79).is_ok());
     }
 
     #[test]
@@ -597,6 +529,10 @@ mod tests {
             ("on ctrl+f10\nend", "Line 1: f10 controls rekey, so scripts can't take it over"),
             ("on x\non y\nend", "Line 2: 'on' can't be inside another block. Is an 'end' missing?"),
             ("\nrepeat 2\nwait 1", "Line 2: this block has no 'end'"),
+            ("press shift+f10", "Line 1: f10 stops scripts, so they can't press it. --stop-key f8 chooses another key"),
+            ("down f10", "Line 1: f10 stops scripts, so they can't press it. --stop-key f8 chooses another key"),
+            ("up f10", "Line 1: f10 stops scripts, so they can't press it. --stop-key f8 chooses another key"),
+            ("remap a f10", "Line 1: f10 stops scripts, so they can't press it. --stop-key f8 chooses another key"),
         ] {
             assert_eq!(parse(text).err().as_deref(), Some(error));
             assert_eq!(Some(error_line(error)), error[5..].split(':').next().map(|n| n.parse().ok()), "{error}");

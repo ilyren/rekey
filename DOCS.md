@@ -17,7 +17,7 @@
 
 ## The window
 
-- **Record (F9)** starts and stops recording. The result replaces the text in the window. If you have unsaved changes, rekey asks whether to save them first. Ctrl+Z brings the old text back, but only until the next edit.
+- **Record (F9)** starts and stops recording. The result replaces the text in the window. If you have unsaved changes, rekey asks whether to save them first. It doesn't ask about a recording that you haven't edited. Ctrl+Z brings the old text back, but only until the next edit.
 - **Play (F10)** plays the script in the window. F10 stops it again.
 - **Open** and **Save** work with `.rekey` files. These are plain UTF-8 text, so any editor can change them. **Save as** saves under another name.
 - **Help** opens this page in the browser.
@@ -27,7 +27,7 @@ The window follows the light or dark app mode of Windows.
 
 Ctrl+O, Ctrl+S, Ctrl+Shift+S and F1 do the same as Open, Save, Save as and Help.
 
-F9 and F10 work from any window. rekey minimizes while it records or plays, and the taskbar shows which. After a recording it comes back. After playing it comes back only if you started the script from its window, or if a line has an error, which is then selected. When a script ends or is stopped, all keys it still held are released.
+F9 and F10 work from any window. While rekey records or plays, they also work together with Ctrl, Shift, Alt or the Windows key, so a held key can't keep you from stopping. rekey minimizes while it records or plays, and the taskbar shows which. After a recording it comes back. After playing it comes back only if you started the script from its window, or if a line has an error, which is then selected. When a script ends or is stopped, all keys it still held are released.
 
 ### Other keys than F9 and F10
 
@@ -388,7 +388,7 @@ end
 | Kind | Names |
 |---|---|
 | Letters, digits | `a` to `z`, `0` to `9` |
-| Function keys | `f1` to `f24`. F9 and F10 control rekey, or [the keys you chose](#other-keys-than-f9-and-f10), so they can't be hotkeys or remapped |
+| Function keys | `f1` to `f24`. F9 and F10 control rekey, or [the keys you chose](#other-keys-than-f9-and-f10), so they can't be hotkeys or remapped. Scripts can't press F10 either, because that would stop them |
 | Modifiers | `ctrl` `shift` `alt` `win` are the left ones, `rctrl` `rshift` `ralt` `rwin` the right ones |
 | Editing | `enter` `esc` `space` `tab` `backspace` `delete` `insert` `menu` |
 | Moving | `left` `right` `up` `down` `home` `end` `pageup` `pagedown` |

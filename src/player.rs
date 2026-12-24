@@ -1,12 +1,12 @@
 //! Runs a parsed script. Knows nothing about Windows, so it can be tested anywhere.
 
 use crate::expr::{Context, Expr, Value, Vars};
-use crate::script::{Block, Cmd, Key, Parser, Script, is_modifier, parse_combo};
+use crate::keys::{Key, SHIFT, is_modifier};
+use crate::script::{Block, Cmd, Parser, Script, parse_press};
 use std::collections::{HashSet, VecDeque};
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, PartialEq)]
@@ -31,6 +31,8 @@ pub trait System {
     fn key_for(&self, c: char) -> Option<(Key, bool)>;
     /// Whether the user holds this key. Keys that scripts press don't count.
     fn is_held(&self, key: Key) -> bool;
+    fn now(&self) -> Instant;
+    fn sleep(&mut self, time: Duration);
 }
 
 /// Things that happen while a script runs.
@@ -74,9 +76,9 @@ enum Exit {
 }
 
 /// How long `press` and `type` hold a key. Games that poll input miss zero-length presses.
-const HOLD_MS: f64 = 20.0;
+pub const HOLD_MS: f64 = 20.0;
 /// Pause after each typed key, so games see a double letter as two presses.
-const GAP_MS: f64 = 20.0;
+pub const GAP_MS: f64 = 20.0;
 /// How often waits look for events and for the stop key.
 const POLL: Duration = Duration::from_millis(10);
 /// An unassigned key. Pressed before Alt or Win goes up, it keeps menus from opening.
@@ -91,8 +93,9 @@ const MIN_PASS: Duration = Duration::from_millis(1);
 
 /// Functions deeper than this are most likely calling themselves without end.
 const MAX_CALLS: usize = 100;
-/// Stack for the thread that plays, enough for that many calls with loops and conditions in them.
-pub const STACK_SIZE: usize = 64 << 20;
+/// Stack for the thread that plays, enough for that many calls inside the deepest calculations. Only what is used of it
+/// takes memory.
+pub const STACK_SIZE: usize = 256 << 20;
 
 /// Time between the steps of a glide.
 const GLIDE_STEP_MS: f64 = 8.0;
@@ -140,8 +143,8 @@ impl<'a> Player<'a> {
             inputs: VecDeque::new(),
             running_input: false,
             stop,
+            due: system.now(),
             system,
-            due: Instant::now(),
             held: Vec::new(),
             hold: HOLD_MS,
             gap: GAP_MS,
@@ -160,8 +163,8 @@ impl<'a> Player<'a> {
         };
         // Never leave keys stuck down, even if the script was stopped halfway.
         let held = std::mem::take(&mut self.held);
-        let released = held.iter().rev().try_for_each(|&key| self.system.send(Action::Key(key, false)));
-        result.and(released)
+        // `and` keeps the first error, and a key that fails doesn't keep the others down.
+        held.iter().rev().fold(result, |result, &key| result.and(self.system.send(Action::Key(key, false))))
     }
 
     fn listen(&mut self) -> Result<(), String> {
@@ -258,11 +261,11 @@ impl<'a> Player<'a> {
 
     fn interrupt(&mut self, block: &[(usize, Cmd)]) -> Result<(), String> {
         let line = self.line;
-        self.due = Instant::now();
+        self.due = self.system.now();
         self.frames.push(Vars::new());
         self.run(block)?;
         self.frames.pop();
-        self.due = Instant::now();
+        self.due = self.system.now();
         self.line = line;
         Ok(())
     }
@@ -302,7 +305,7 @@ impl<'a> Player<'a> {
                 Cmd::PressNamed(names, hold) => {
                     let hold = hold.as_ref().map_or(Ok(self.hold), |ms| self.ms(ms))?;
                     let names = names.eval(self)?.to_string();
-                    self.press(&parse_combo(&names)?, hold)?;
+                    self.press(&parse_press(&names)?, hold)?;
                 }
                 Cmd::Scroll(notches) => {
                     let delta = self.num(notches)? * 120.0;
@@ -422,11 +425,11 @@ impl<'a> Player<'a> {
     }
 
     fn endless_pass(&mut self, body: &[(usize, Cmd)]) -> Result<Option<Exit>, String> {
-        let start = Instant::now();
+        let start = self.system.now();
         let exit = self.pass(body)?;
-        if start.elapsed() < MIN_PASS {
-            sleep(MIN_PASS);
-            self.due = Instant::now();
+        if self.system.now() - start < MIN_PASS {
+            self.system.sleep(MIN_PASS);
+            self.due = self.system.now();
         }
         Ok(exit)
     }
@@ -439,7 +442,6 @@ impl<'a> Player<'a> {
     }
 
     fn type_text(&mut self, text: &str, hold: f64, gap: f64) -> Result<(), String> {
-        const SHIFT: Key = 0xA0;
         // Real keys would turn into shortcuts, and pressing Shift would release a held one.
         if self.held.iter().any(|&key| is_modifier(key)) {
             return self.system.send(Action::Paste(text));
@@ -478,7 +480,7 @@ impl<'a> Player<'a> {
 
     /// Makes up for lateness, but lasts at least `min` ms.
     fn sleep(&mut self, ms: f64, min: f64, interruptible: bool) -> Result<(), String> {
-        let now = Instant::now();
+        let now = self.system.now();
         if now > self.due + MAX_CATCH_UP {
             self.due = now;
         }
@@ -492,11 +494,11 @@ impl<'a> Player<'a> {
             if interruptible {
                 self.handle_events()?;
             }
-            let left = end.saturating_duration_since(Instant::now());
+            let left = end.saturating_duration_since(self.system.now());
             if left.is_zero() {
                 break;
             }
-            sleep(left.min(POLL));
+            self.system.sleep(left.min(POLL));
         }
         self.due = due;
         Ok(())
@@ -540,15 +542,39 @@ impl Context for Player<'_> {
 mod tests {
     use super::*;
     use crate::script::parse;
+    use std::cell::Cell;
     use std::sync::mpsc::channel;
 
-    /// Calls a function for every action. Has keys for digits and "!" only.
-    struct Fake<F>(F);
+    /// Time that passes only when a test or the player says so.
+    struct Clock {
+        start: Instant,
+        ms: Cell<f64>,
+    }
 
-    impl<F: FnMut(Action)> System for Fake<F> {
+    impl Clock {
+        fn new() -> Self {
+            Clock { start: Instant::now(), ms: Cell::new(0.0) }
+        }
+
+        fn pass(&self, ms: f64) {
+            self.ms.set(self.ms.get() + ms);
+        }
+    }
+
+    /// Calls a function for every action. Has keys for digits and "!" only.
+    struct Fake<'a, F>(&'a Clock, F);
+
+    impl<F: FnMut(Action) -> Result<(), String>> System for Fake<'_, F> {
         fn send(&mut self, action: Action) -> Result<(), String> {
-            self.0(action);
-            Ok(())
+            self.1(action)
+        }
+
+        fn now(&self) -> Instant {
+            self.0.start + Duration::from_secs_f64(self.0.ms.get() / 1000.0)
+        }
+
+        fn sleep(&mut self, time: Duration) {
+            self.0.pass(time.as_secs_f64() * 1000.0);
         }
 
         fn cursor(&self) -> (i32, i32) {
@@ -588,9 +614,83 @@ mod tests {
         events.into_iter().for_each(|e| sender.send(e).unwrap());
         drop(sender);
         let mut sent = Vec::new();
-        let mut system = Fake(|action: Action| sent.push(format!("{action:?}")));
+        let clock = Clock::new();
+        let mut system = Fake(&clock, |action: Action| {
+            sent.push(format!("{action:?}"));
+            Ok(())
+        });
         Player::new(&parse(text)?, &receiver, &AtomicBool::new(false), &mut system).play()?;
         Ok(sent)
+    }
+
+    /// Plays without any events. `send` gets every action.
+    fn play_on(
+        clock: &Clock,
+        text: &str,
+        stop: &AtomicBool,
+        send: impl FnMut(Action) -> Result<(), String>,
+    ) -> Result<(), String> {
+        Player::new(&parse(text).unwrap(), &no_events(), stop, &mut Fake(clock, send)).play()
+    }
+
+    /// Keys that are still down after a script whose `fail`th action fails, or that is stopped by it.
+    fn left_down(text: &str, fail: Option<usize>, stop_at: Option<usize>) -> (Vec<Key>, Result<(), String>) {
+        let (stop, mut down, mut count) = (AtomicBool::new(false), Vec::new(), 0);
+        let result = play_on(&Clock::new(), text, &stop, |action| {
+            count += 1;
+            stop.fetch_or(stop_at == Some(count), Ordering::Relaxed);
+            if fail == Some(count) {
+                return Err(format!("blocked {action:?}"));
+            }
+            match action {
+                Action::Key(key, true) => down.push(key),
+                Action::Key(key, false) => down.retain(|&k| k != key),
+                _ => {}
+            }
+            Ok(())
+        });
+        (down, result)
+    }
+
+    #[test]
+    fn deep_calls_with_deep_calculations_fit_the_stack() {
+        // Every operator level inside every pair of parentheses.
+        let deep = format!("{}f(){}", "0 or 1 and 1 == 1 + 1 * (".repeat(48), ")".repeat(48));
+        let text = format!("function f()\nx = {deep}\nend\nf()");
+        let player = std::thread::Builder::new().stack_size(STACK_SIZE).spawn(move || try_play(&text)).unwrap();
+        let error = "Line 2: 'f' is called too deep. Does it call itself without end?";
+        assert_eq!(player.join().unwrap(), Err(error.into()));
+    }
+
+    #[test]
+    fn releases_held_keys_after_an_error() {
+        let error = "Line 3: unknown variable 'y'";
+        assert_eq!(left_down("down shift\ndown a\nwait y", None, None), (vec![], Err(error.into())));
+        // The fourth action is the "up" of ctrl+c.
+        let (down, result) = left_down("down shift\npress ctrl+c", Some(4), None);
+        assert_eq!((down, result), (vec![], Err("Line 2: blocked Key(67, false)".into())));
+    }
+
+    #[test]
+    fn releases_held_keys_when_stopped() {
+        for text in ["down shift\ndown a\nrepeat\nend", "down shift\npress(5000) a", "down shift\ndown a\nwait 5000"] {
+            assert_eq!(left_down(text, None, Some(2)), (vec![], Ok(())), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_can_not_be_released_does_not_keep_others_down() {
+        // The third action releases A, the last key that went down.
+        let (down, result) = left_down("down shift\ndown a", Some(3), None);
+        assert_eq!((down, result), (vec![0x41], Err("blocked Key(65, false)".into())));
+    }
+
+    #[test]
+    fn scripts_can_not_press_the_stop_key() {
+        assert_eq!(
+            try_play("x = 10\npress shift+f{x}"),
+            Err("Line 2: f10 stops scripts, so they can't press it. --stop-key f8 chooses another key".into())
+        );
     }
 
     #[test]
@@ -643,7 +743,7 @@ mod tests {
             ("press(60) {2}", 60),
         ] {
             let time = time(text, 0);
-            assert!((ms..ms + 30).contains(&time), "{text}: {time}");
+            assert_eq!(time, ms, "{text}");
         }
         assert_eq!(try_play("type(-1) 2"), Err("Line 1: can't wait -1 ms".into()));
         // With a space before it, it is just text.
@@ -741,12 +841,13 @@ mod tests {
     fn stopping_inside_a_function_is_not_an_error() {
         let stop = AtomicBool::new(false);
         let mut sent = 0;
-        let mut system = Fake(|_: Action| {
+        let text = "function f()\ntype a\nreturn 1\nend\nmove (1 / f()) 0";
+        let result = play_on(&Clock::new(), text, &stop, |_| {
             sent += 1;
             stop.store(true, Ordering::Relaxed);
+            Ok(())
         });
-        let script = parse("function f()\ntype a\nreturn 1\nend\nmove (1 / f()) 0").unwrap();
-        assert_eq!(Player::new(&script, &no_events(), &stop, &mut system).play(), Ok(()));
+        assert_eq!(result, Ok(()));
         assert_eq!(sent, 1);
     }
 
@@ -860,31 +961,36 @@ mod tests {
     }
 
     /// Runs a script whose every action takes `slow` ms, and returns the total time.
-    fn time(text: &str, slow: u64) -> u128 {
-        let start = Instant::now();
-        let mut system = Fake(|_: Action| sleep(Duration::from_millis(slow)));
-        let script = parse(text).unwrap();
-        Player::new(&script, &no_events(), &AtomicBool::new(false), &mut system).play().unwrap();
-        start.elapsed().as_millis()
+    fn time(text: &str, slow: u32) -> u64 {
+        let clock = Clock::new();
+        let send = |_: Action| {
+            clock.pass(slow.into());
+            Ok(())
+        };
+        play_on(&clock, text, &AtomicBool::new(false), send).unwrap();
+        clock.ms.get().round() as u64
     }
 
     #[test]
     fn lag_does_not_shorten_holds_gaps_and_short_waits() {
         for lag in [0, 10, 25, 45] {
+            let clock = Clock::new();
             let mut times = Vec::new();
-            let mut system = Fake(|action: Action| match action {
-                Action::Key(..) => times.push(Instant::now()),
-                _ => sleep(Duration::from_millis(lag)),
-            });
-            let script =
-                parse("move 1 1\npress a\nmove 1 1\ntype 22\nmove 1 1\ndown a\nwait 60\nup a\nwait 30\npress a")
-                    .unwrap();
-            Player::new(&script, &no_events(), &AtomicBool::new(false), &mut system).play().unwrap();
+            let text = "move 1 1\npress a\nmove 1 1\ntype 22\nmove 1 1\ndown a\nwait 60\nup a\nwait 30\npress a";
+            let send = |action: Action| {
+                match action {
+                    Action::Key(..) => times.push(clock.ms.get()),
+                    _ => clock.pass(lag.into()),
+                }
+                Ok(())
+            };
+            play_on(&clock, text, &AtomicBool::new(false), send).unwrap();
             // press down and up, then down and up for both characters
             let expected = [(0, 1, 20.0), (2, 3, 20.0), (3, 4, 20.0), (4, 5, 20.0), (6, 7, 60.0), (7, 8, 30.0)];
             for (from, to, wanted) in expected {
-                let ms = (times[to] - times[from]).as_secs_f64() * 1000.0;
-                assert!(ms >= wanted, "lag {lag}, {from} to {to}: {ms}");
+                let ms = times[to] - times[from];
+                // The clock counts whole nanoseconds.
+                assert!(ms >= wanted - 0.001, "lag {lag}, {from} to {to}: {ms}");
             }
         }
     }
@@ -892,30 +998,29 @@ mod tests {
     #[test]
     fn a_late_command_shortens_long_waits_and_glides() {
         // 4 x 140 plus the last action. Without catching up it would be 4 x 170.
-        let ms = time("repeat 4\nwait 140\nmove 1 1\nend", 30);
-        assert!((590..660).contains(&ms), "{ms}");
-        // 10 steps of 8 ms. Without catching up it would be 10 x 14.
-        let ms = time("move 40 20 80", 6);
-        assert!((80..125).contains(&ms), "{ms}");
+        assert_eq!(time("repeat 4\nwait 140\nmove 1 1\nend", 30), 590);
+        // 10 steps of 8 ms plus the last action. Without catching up it would be 10 x 14.
+        assert_eq!(time("move 40 20 80", 6), 86);
     }
 
     #[test]
     fn a_long_stall_does_not_swallow_the_next_wait() {
-        assert!(time("move 1 1\nwait 30", 100) >= 130);
+        assert_eq!(time("move 1 1\nwait 30", 100), 130);
         // Above 100 ms, catching up may shorten a wait.
-        assert!(time("move 1 1\nwait 200", 150) >= 350);
+        assert_eq!(time("move 1 1\nwait 200", 150), 350);
+        assert_eq!(time("move 1 1\nwait 200", 40), 200);
     }
 
     #[test]
     fn endless_loops_take_at_least_1ms_per_pass() {
-        let (stop, start, mut passes) = (AtomicBool::new(false), Instant::now(), 0);
-        let mut system = Fake(|_: Action| {
+        let (stop, clock, mut passes) = (AtomicBool::new(false), Clock::new(), 0);
+        let send = |_: Action| {
             passes += 1;
-            stop.store(start.elapsed() > Duration::from_millis(100), Ordering::Relaxed);
-        });
-        let script = parse("repeat\nmove 1 1\nend").unwrap();
-        Player::new(&script, &no_events(), &stop, &mut system).play().unwrap();
-        assert!((2..=102).contains(&passes), "{passes}");
+            stop.store(clock.ms.get() >= 100.0, Ordering::Relaxed);
+            Ok(())
+        };
+        play_on(&clock, "repeat\nmove 1 1\nend", &stop, send).unwrap();
+        assert_eq!(passes, 101);
     }
 
     #[test]

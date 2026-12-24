@@ -33,7 +33,7 @@ components:
 
 # Design System: rekey
 
-Describes the window as built in `src/ui.rs`. All sizes are in pixels at 96 DPI and are scaled by the window's DPI.
+Describes the window as built in `src/ui/`. All sizes are in pixels at 96 DPI and are scaled by the window's DPI.
 
 ## Overview
 
@@ -99,26 +99,26 @@ The number field and the editor have the sunken `WS_EX_CLIENTEDGE` border, which
 | State | Window | Enabled |
 |---|---|---|
 | Idle | Visible | Everything |
-| Recording | Minimized | Record (as Stop) only |
-| Playing | Minimized | Play (as Stop) only |
+| Recording | Minimized | Record (as Stop), Help and Sounds |
+| Playing | Minimized | Play (as Stop), Help and Sounds |
 
 The window comes back to the front when recording ends. After playing it does so only if the script was started from the window or has an error in a line, so stopping one never pulls a player out of a game. With `--play` it starts minimized and stays that way, and errors go to stderr.
 
 ## Keyboard
 
-- F9 and F10 work from any window. `--record-key` and `--stop-key` replace them, and every label and message shows the chosen keys.
+- F9 and F10 work from any window, and while recording or playing also with Ctrl, Shift, Alt or Win held. `--record-key` and `--stop-key` replace them, and every label and message shows the chosen keys.
 - Alt+O, Alt+S, Alt+A, Alt+H, Alt+U, Alt+M, Alt+X and Alt+R reach Open, Save, Save as, Help, Sounds, Mouse moves/sec, Exact timing and Relative mouse.
 - Ctrl+O, Ctrl+S, Ctrl+Shift+S and F1 work as Open, Save, Save as and Help.
 - The editor has the focus at the start and after a recording. Otherwise the last control gets it back when the window becomes active.
-- Tab follows the order of the `controls` array in `create_controls`.
+- Tab follows the order of the `CONTROLS` table in `src/ui/controls.rs`.
 - Esc does nothing, on purpose: the edit control would close the window.
 
 ## Do's and Don'ts
 
 ### Do:
 
-- Use standard controls and system colors, so contrast themes and visual styles keep working. Fixed colors are for dark mode only. New checkboxes have to be added to the `WM_NOTIFY` arm in `window_proc`.
-- Put new controls in all four places: an id between `RECORD` and `STATUS` (`set_fonts` loops over that range), `create_controls`, `layout`, and `show_state` if it has to be disabled while busy.
+- Use standard controls and system colors, so contrast themes and visual styles keep working. Fixed colors are for dark mode only.
+- Add new controls to the `CONTROLS` table, with an id of their own. It says where they are, when they are enabled and what their tooltip is.
 - Scale every size by DPI, and check that the row still fits at the minimum width.
 - Write labels in sentence case, and status lines that name the next key to press.
 

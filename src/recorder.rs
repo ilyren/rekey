@@ -1,6 +1,9 @@
 //! Turns recorded input into script text.
 
-use crate::script::{Key, is_modifier, key_name};
+use crate::keys::{
+    ALT, CTRL, EXT, Key, RALT, RCTRL, RSHIFT, RWIN, SHIFT, WIN, is_modifier, is_mouse, is_numpad, key_name,
+};
+use crate::player::{GAP_MS, HOLD_MS};
 use std::collections::HashSet;
 
 /// Keys and clicks held longer than this are written as down and up.
@@ -18,9 +21,9 @@ const MOVE_PAUSE_MS: u64 = 100;
 /// How far a glide may stray from the recorded path, in pixels.
 const PATH_TOLERANCE: f64 = 8.0;
 /// `type` takes this long per character.
-const CHARACTER_MS: u64 = 40;
+const CHARACTER_MS: u64 = (HOLD_MS + GAP_MS) as u64;
 /// `press` takes this long to play.
-const PRESS_MS: u64 = 20;
+const PRESS_MS: u64 = HOLD_MS as u64;
 /// Most script lines with input that one repeat looks for.
 const MAX_REPEAT_LINES: usize = 50;
 
@@ -54,6 +57,7 @@ pub struct Recorder {
     last_move: Option<(u64, i32, i32)>,
     /// Newest move not kept yet.
     pending: Option<(u64, i32, i32)>,
+    after_dead_key: bool,
 }
 
 impl Recorder {
@@ -66,11 +70,41 @@ impl Recorder {
             held: HashSet::new(),
             last_move: None,
             pending: None,
+            after_dead_key: false,
         }
     }
 
-    pub fn is_held(&self, key: Key) -> bool {
-        self.held.contains(&key)
+    /// Whether one of these keys is held.
+    fn holds(&self, keys: &[Key]) -> bool {
+        keys.iter().any(|key| self.held.contains(key))
+    }
+
+    /// The character that a key going down types, if it can be written as text. Call it before `key`.
+    /// `translate` asks the keyboard layout, given Shift and AltGr. It returns the number of UTF-16 units, negative
+    /// for a dead key, and the units.
+    pub fn typed(&mut self, key: Key, translate: impl FnOnce(bool, bool) -> (i32, [u16; 8])) -> Option<char> {
+        // Many programs give these other jobs than the same characters above the letters.
+        if is_numpad(key) {
+            self.after_dead_key = false;
+            return None;
+        }
+        // Programs may send modifiers without EXT.
+        let (shift, ctrl) = ([SHIFT, RSHIFT, RSHIFT & !EXT], [CTRL, RCTRL, RCTRL & !EXT]);
+        // AltGr arrives as left Ctrl plus right Alt.
+        let altgr = self.holds(&[CTRL]) && self.holds(&[RALT]);
+        let shortcut = self.holds(&ctrl) || self.holds(&[ALT, RALT, RALT & !EXT]);
+        if self.holds(&[WIN, RWIN, WIN & !EXT, RWIN & !EXT]) || shortcut && !altgr {
+            return None;
+        }
+        let (len, text) = translate(self.holds(&shift), altgr);
+        if len == 0 {
+            return None;
+        }
+        // A dead key changes the next letter, so both have to be played as real keys.
+        if std::mem::replace(&mut self.after_dead_key, len < 0) || len != 1 {
+            return None;
+        }
+        char::from_u32(text[0].into()).filter(|c| !c.is_control())
     }
 
     pub fn mouse_move(&mut self, t: u64, x: i32, y: i32) {
@@ -292,7 +326,7 @@ impl Recorder {
                     taken.extend([j, up]);
                     (end, last_char) = (t, j);
                 }
-                Down(key @ (0xA0 | 0x1A1 | 0xA2 | 0x1A5), _) => modifiers.push((key, j, None)),
+                Down(key @ (SHIFT | RSHIFT | CTRL | RALT), _) => modifiers.push((key, j, None)),
                 Up(key) => {
                     let open = modifiers.iter_mut().find(|m| m.0 == key && m.2.is_none());
                     let Some(open) = open else { break };
@@ -323,8 +357,7 @@ impl Recorder {
         let (start, Down(first, _)) = self.events[i] else { return None };
         let mut keys = vec![first];
         let mut taken = vec![i];
-        let is_mouse = first <= 6;
-        if self.relative || !is_modifier(first) && !is_mouse {
+        if self.relative || !is_modifier(first) && !is_mouse(first) {
             // Fast typing overlaps keys, so other input may come before this one goes up.
             taken.push(self.tap(i)?);
         } else {
@@ -474,8 +507,6 @@ mod tests {
     use super::*;
     use crate::script::parse;
 
-    const SHIFT: Key = 0xA0;
-    const CTRL: Key = 0xA2;
     const ENTER: Key = 0x0D;
 
     /// Presses keys from a list such as "+h -h", 40 ms apart. Capitals are typed characters.
@@ -486,7 +517,7 @@ mod tests {
                 "ctrl" => (CTRL, None),
                 "enter" => (ENTER, None),
                 "left" => (0x125, None),
-                c => (c.to_uppercase().as_bytes()[0].into(), if r.is_held(CTRL) { None } else { c.chars().next() }),
+                c => (c.to_uppercase().as_bytes()[0].into(), if r.holds(&[CTRL]) { None } else { c.chars().next() }),
             };
             r.key(start + i as u64 * 40, key, word.starts_with('+'), typed);
         }
@@ -498,6 +529,75 @@ mod tests {
         let text = r.finish(false);
         assert!(parse(&text).is_ok(), "{text}");
         text
+    }
+
+    /// What a key types while others are held, on a layout where it types `text`.
+    fn typed(held: &[Key], key: Key, text: &str) -> Option<char> {
+        let mut r = Recorder::new(10, false);
+        held.iter().for_each(|&key| r.key(0, key, true, None));
+        r.typed(key, |_, _| units(text))
+    }
+
+    fn units(text: &str) -> (i32, [u16; 8]) {
+        let mut units = [0; 8];
+        text.encode_utf16().zip(&mut units).for_each(|(unit, to)| *to = unit);
+        (text.encode_utf16().count() as i32, units)
+    }
+
+    #[test]
+    fn shortcuts_type_nothing_but_shift_and_altgr_do() {
+        const A: Key = 0x41;
+        for held in [&[][..], &[SHIFT], &[RSHIFT], &[CTRL, RALT], &[CTRL, RALT, SHIFT]] {
+            assert_eq!(typed(held, A, "a"), Some('a'), "{held:x?}");
+        }
+        for held in [&[CTRL][..], &[RCTRL], &[ALT], &[RALT], &[CTRL, ALT], &[WIN], &[RWIN], &[WIN, CTRL, RALT]] {
+            assert_eq!(typed(held, A, "a"), None, "{held:x?}");
+        }
+        // No text, a control character, and more than one unit.
+        for text in ["", "\u{8}", "ab", "\u{1F600}"] {
+            assert_eq!(typed(&[], A, text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_layout_hears_about_shift_and_altgr() {
+        for (held, expected) in [
+            (&[][..], (false, false)),
+            (&[SHIFT], (true, false)),
+            (&[RSHIFT], (true, false)),
+            (&[CTRL, RALT], (false, true)),
+        ] {
+            let mut r = Recorder::new(10, false);
+            held.iter().for_each(|&key| r.key(0, key, true, None));
+            let mut asked = None;
+            r.typed(0x41, |shift, altgr| {
+                asked = Some((shift, altgr));
+                units("a")
+            });
+            assert_eq!(asked, Some(expected), "{held:x?}");
+        }
+    }
+
+    #[test]
+    fn a_dead_key_and_the_letter_after_it_are_real_keys() {
+        let mut r = Recorder::new(10, false);
+        let mut press = |text| r.typed(0x41, |_, _| units(text));
+        assert_eq!(press("a"), Some('a'));
+        assert_eq!(r.typed(0xDD, |_, _| (-1, [0; 8])), None);
+        let mut press = |text| r.typed(0x41, |_, _| units(text));
+        // Shift, which types nothing, may come in between.
+        assert_eq!([press(""), press("a"), press("a")], [None, None, Some('a')]);
+        // The next recording starts fresh.
+        assert_eq!(r.typed(0xDD, |_, _| (-1, [0; 8])), None);
+        assert_eq!(typed(&[], 0x41, "a"), Some('a'));
+    }
+
+    #[test]
+    fn numpad_keys_stay_numpad_keys() {
+        for key in [0x60, 0x65, 0x6B, 0x6F | EXT] {
+            assert_eq!(typed(&[], key, "5"), None);
+        }
+        assert_eq!(typed(&[], 0x35, "5"), Some('5'));
     }
 
     #[test]

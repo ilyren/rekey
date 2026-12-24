@@ -8,6 +8,9 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{dir}/app.manifest");
 
+        // Load DLLs from System32 only. The exe is run from Downloads, where anything may have put a dwmapi.dll.
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+
         let resources = Path::new(&std::env::var("OUT_DIR").unwrap()).join("app.res");
         std::fs::write(&resources, icon_resources(&std::fs::read("app.ico").unwrap())).unwrap();
         println!("cargo:rustc-link-arg-bins={}", resources.display());
