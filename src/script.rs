@@ -468,6 +468,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn everything_is_documented() {
+        let docs = include_str!("../DOCS.md");
+        for name in COMMANDS.iter().chain(NAMES.iter().map(|(_, name)| name)) {
+            assert!(docs.contains(&format!("`{name}`")) || docs.contains(&format!("`{name} ")), "{name}");
+        }
+    }
+
+    #[test]
     fn every_key_name_parses_back_to_its_key() {
         for key in 1..0x200 {
             assert_eq!(parse_key(&key_name(key)), Ok(key));

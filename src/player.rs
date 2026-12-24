@@ -813,12 +813,14 @@ mod tests {
     }
 
     #[test]
-    fn readme_scripts_are_valid() {
-        let readme = include_str!("../README.md").replace("\r\n", "\n");
-        let blocks: Vec<&str> = readme.split("```").skip(1).step_by(2).collect();
-        let scripts: Vec<_> = blocks.iter().filter_map(|b| b.strip_prefix('\n')).map(parse).collect();
-        assert_eq!(scripts.len(), 3);
-        scripts.into_iter().for_each(|s| _ = s.unwrap());
+    fn documented_scripts_are_valid() {
+        for (text, count) in [(include_str!("../README.md"), 1), (include_str!("../DOCS.md"), 20)] {
+            let text = text.replace("\r\n", "\n");
+            let blocks = text.split("```").skip(1).step_by(2);
+            let scripts: Vec<_> = blocks.filter_map(|b| b.strip_prefix('\n')).map(parse).collect();
+            assert_eq!(scripts.len(), count);
+            scripts.into_iter().for_each(|s| _ = s.unwrap());
+        }
     }
 
     #[test]
