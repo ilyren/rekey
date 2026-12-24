@@ -187,11 +187,19 @@ impl Parser {
             ("on", [combo]) => {
                 let keys = parse_combo(combo)?;
                 check_trigger(keys[keys.len() - 1])?;
+                // The order of the keys held before the last one doesn't matter.
+                let same = |a: &[Key], b: &[Key]| a.last() == b.last() && a.iter().all(|key| b.contains(key));
+                if self.hotkeys.iter().any(|h| same(&h.keys, &keys) && same(&keys, &h.keys)) {
+                    return Err(format!("there already is a hotkey '{combo}'"));
+                }
                 self.open(Kind::On(keys))
             }
             ("remap", [from, to]) => {
                 let from = parse_key(from)?;
                 check_trigger(from)?;
+                if self.remaps.iter().any(|remap| remap.0 == from) {
+                    return Err(format!("'{}' is already remapped", key_name(from)));
+                }
                 self.remaps.push((from, parse_key(to)?));
                 Ok(())
             }
@@ -400,6 +408,8 @@ mod tests {
             ("if 1\nbreak\nend", "Line 2: 'break' only works inside repeat, while and for"),
             ("if held(foo)\nend", "Line 1: unknown key 'foo'"),
             ("if held(f9)\nend", "Line 1: f9 controls rekey, so scripts can't take it over"),
+            ("on ctrl+shift+x\nend\non shift+ctrl+x\nend", "Line 3: there already is a hotkey 'shift+ctrl+x'"),
+            ("remap a b\nremap a c", "Line 2: 'a' is already remapped"),
             ("return 1", "Line 1: 'return' only works inside a function"),
             ("function f(1)\nend", "Line 1: 'function' looks like this: function add(a, b)"),
             ("function wait(a)\nend", "Line 1: 'function' looks like this: function add(a, b)"),
