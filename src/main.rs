@@ -1,7 +1,9 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod input;
 mod player;
+mod recorder;
 mod script;
 #[cfg(windows)]
 mod ui;
@@ -11,5 +13,6 @@ fn main() {
     ui::run();
 }
 
-#[cfg(not(windows))]
+// The tests that don't touch Windows run anywhere.
+#[cfg(not(any(windows, test)))]
 compile_error!("rekey only runs on Windows");

@@ -1,16 +1,18 @@
 //! The window, the global hotkeys and the recording hooks.
 
-use crate::player::{self, STOP};
-use crate::script::{self, EXT, Recorder};
+use crate::input;
+use crate::player::Player;
+use crate::recorder::Recorder;
+use crate::script::{self, EXT};
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::Error;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -34,6 +36,8 @@ const STATUS: i32 = 17;
 
 const WM_PLAY_DONE: u32 = WM_APP;
 const IDLE: &str = "Ready. F9 records, F10 plays, from any window.";
+
+static STOP: AtomicBool = AtomicBool::new(false);
 
 struct Recording {
     start: Instant,
@@ -235,7 +239,9 @@ fn toggle_play(hwnd: HWND) {
     unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
     let window = hwnd as usize;
     PLAYING.set(Some(thread::spawn(move || {
-        let result = player::play(&cmds);
+        // Give the window underneath time to take focus after ours minimizes.
+        thread::sleep(Duration::from_millis(200));
+        let result = Player::new(&STOP, &mut input::send).play(&cmds);
         unsafe { PostMessageW(window as HWND, WM_PLAY_DONE, 0, 0) };
         result
     })));
