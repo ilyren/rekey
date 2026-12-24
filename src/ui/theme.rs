@@ -110,12 +110,12 @@ fn fill(hdc: HDC, rect: &RECT, color: COLORREF) {
 fn draw_dark_checkbox(draw: &NMCUSTOMDRAW) -> u32 {
     let checkbox = draw.hdr.hwndFrom;
     let has = |state| draw.uItemState & state != 0;
+    if draw.dwDrawStage != CDDS_PREPAINT {
+        return CDRF_DODEFAULT;
+    }
     unsafe {
         let theme = OpenThemeData(checkbox, w!("Button"));
-        if draw.dwDrawStage != CDDS_PREPAINT || theme == 0 {
-            if theme != 0 {
-                CloseThemeData(theme);
-            }
+        if theme == 0 {
             return CDRF_DODEFAULT;
         }
         // The states are in this order for both boxes: normal, hot, pressed, disabled.

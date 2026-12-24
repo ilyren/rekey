@@ -64,7 +64,7 @@ pub fn read_input(input: impl BufRead, events: Sender<Event>) {
         }
     }
     if let Err(e) = parser.finish() {
-        let _ = events.send(Event::Error(format!("Input: {e}")));
+        _ = events.send(Event::Error(format!("Input: {e}")));
     }
 }
 
@@ -742,8 +742,7 @@ mod tests {
             ("x = 70\npress(x) ctrl+c", 70),
             ("press(60) {2}", 60),
         ] {
-            let time = time(text, 0);
-            assert_eq!(time, ms, "{text}");
+            assert_eq!(time(text, 0), ms, "{text}");
         }
         assert_eq!(try_play("type(-1) 2"), Err("Line 1: can't wait -1 ms".into()));
         // With a space before it, it is just text.

@@ -253,7 +253,7 @@ fn end_playing() -> Option<(thread::Result<Result<(), String>>, bool)> {
         drop(hooks);
         for key in triggers.held_remaps() {
             // Nothing is left to report to: the script has already ended.
-            let _ = input::send(Action::Key(key, false));
+            _ = input::send(Action::Key(key, false));
         }
     }
     Some((player.join(), from_window))

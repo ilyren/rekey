@@ -258,7 +258,7 @@ fn ask(hwnd: HWND, question: PCWSTR, buttons: MESSAGEBOX_STYLE) -> MESSAGEBOX_RE
 
 fn print_error(message: &str) {
     // Fails if nobody reads our stderr, and then there is nowhere left to report it.
-    let _ = writeln!(std::io::stderr(), "{message}");
+    _ = writeln!(std::io::stderr(), "{message}");
 }
 
 fn error(hwnd: HWND, message: &str) {

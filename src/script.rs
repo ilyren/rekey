@@ -412,7 +412,6 @@ fn parse_sent_key(name: &str) -> Result<Key, String> {
     Ok(key)
 }
 
-/// Keys for `press`.
 pub fn parse_press(combo: &str) -> Result<Vec<Key>, String> {
     combo.split('+').map(parse_sent_key).collect()
 }

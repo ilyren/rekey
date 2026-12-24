@@ -66,7 +66,6 @@ pub fn layout() -> HKL {
     unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), null_mut())) }
 }
 
-/// Whether Caps Lock is on.
 pub fn caps_lock() -> bool {
     let read = || unsafe { GetKeyState(VK_CAPITAL.into()) } & 1 != 0;
     // Windows keeps the state per thread, and only updates it when the thread reads key messages. Ours don't get any
