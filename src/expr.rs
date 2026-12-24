@@ -1,5 +1,6 @@
 //! Values and expressions: numbers, text, variables, math, comparisons and ranges.
 
+use crate::script::{Key, check_trigger, parse_key};
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::fmt;
@@ -11,6 +12,7 @@ pub type Vars = HashMap<String, Value>;
 pub trait Context {
     fn var(&self, name: &str) -> Option<Value>;
     fn call(&mut self, function: &str, args: Vec<Value>) -> Result<Value, String>;
+    fn is_held(&self, key: Key) -> bool;
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,6 +52,8 @@ pub enum Expr {
     Var(String),
     /// Function name and arguments.
     Call(String, Vec<Expr>),
+    /// Whether the user holds this key.
+    Held(Key),
     Neg(Box<Expr>),
     Not(Box<Expr>),
     Op(&'static str, Box<Expr>, Box<Expr>),
@@ -61,6 +65,8 @@ enum Token<'a> {
     Text(&'a str),
     /// A variable, or an operator that is a word.
     Name(&'a str),
+    /// `held(key)`. One token, because key names such as 5 are not values.
+    Held(Key),
     Symbol(&'static str),
 }
 
@@ -97,6 +103,16 @@ fn tokenize(mut s: &str) -> Result<Vec<Token<'_>>, String> {
             tokens.push(Token::Num(s[..len].parse().map_err(|_| format!("bad number '{}'", &s[..len]))?));
         } else if c.is_alphabetic() || c == '_' {
             len = s.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(s.len());
+            if &s[..len] == "held"
+                && let Some(rest) = s[len..].trim_start().strip_prefix('(')
+            {
+                let (key, rest) = rest.split_once(')').ok_or("missing ')'")?;
+                let key = parse_key(key.trim())?;
+                check_trigger(key)?;
+                tokens.push(Token::Held(key));
+                s = rest;
+                continue;
+            }
             tokens.push(Token::Name(&s[..len]));
         } else {
             let symbol = SYMBOLS.into_iter().find(|&y| s.starts_with(y));
@@ -162,6 +178,7 @@ impl Tokens<'_> {
         match self.0.next() {
             Some(Token::Num(n)) => Ok(Expr::Value(Value::Num(n))),
             Some(Token::Text(s)) => Ok(Expr::Value(Value::Text(s.into()))),
+            Some(Token::Held(key)) => Ok(Expr::Held(key)),
             Some(Token::Name("true")) => Ok(Expr::Value(Value::Num(1.0))),
             Some(Token::Name("false")) => Ok(Expr::Value(Value::Num(0.0))),
             Some(Token::Name(name)) if is_name(name) => {
@@ -208,6 +225,17 @@ impl Expr {
         Ok(all)
     }
 
+    /// Adds the keys that `held` asks for.
+    pub fn held_keys(&self, keys: &mut Vec<Key>) {
+        match self {
+            Expr::Held(key) => keys.push(*key),
+            Expr::Neg(e) | Expr::Not(e) => e.held_keys(keys),
+            Expr::Op(_, a, b) => [a, b].iter().for_each(|e| e.held_keys(keys)),
+            Expr::Call(_, args) => args.iter().for_each(|e| e.held_keys(keys)),
+            Expr::Value(_) | Expr::Var(_) => {}
+        }
+    }
+
     pub fn is_range(&self) -> bool {
         matches!(self, Expr::Op("..", ..))
     }
@@ -229,6 +257,7 @@ impl Expr {
                 let args = args.iter().map(|arg| arg.eval(context)).collect::<Result<_, _>>()?;
                 return context.call(name, args);
             }
+            Expr::Held(key) => return Ok(truth(context.is_held(*key))),
             Expr::Neg(e) => return Ok(Value::Num(-e.eval(context)?.num()?)),
             Expr::Not(e) => return Ok(truth(!e.eval(context)?.is_true())),
             Expr::Op(op, a, b) => (*op, a, b),
@@ -298,6 +327,10 @@ mod tests {
             let args: Vec<String> = args.iter().map(Value::to_string).collect();
             Ok(Value::Text(format!("{function}:{}", args.join("|"))))
         }
+
+        fn is_held(&self, key: Key) -> bool {
+            key == 0x35
+        }
     }
 
     fn eval(s: &str) -> Result<String, String> {
@@ -320,6 +353,7 @@ mod tests {
             ("\"hi \" + name + x", "hi bob5"),
             ("\"5\" == x", "0"),
             ("f() + g(1, h(x), (2 + 3) * 2)", "f:g:1|h:5|10"),
+            ("not held(a) and held( 5 )", "1"),
             // The right side would fail if it ran.
             ("true or nope", "1"),
         ] {

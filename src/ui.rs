@@ -53,10 +53,11 @@ struct Recording {
     hooks: Vec<HHOOK>,
 }
 
-/// The hotkeys and remaps of the script that is playing.
+/// What the script that is playing wants to know about real input.
 struct Listening {
     triggers: Triggers,
-    events: Sender<Event>,
+    /// Keeps the script running, so there is none if it only uses `held`.
+    events: Option<Sender<Event>>,
     hooks: Vec<HHOOK>,
 }
 
@@ -313,9 +314,11 @@ fn toggle_play(hwnd: HWND) {
         thread::spawn(move || player::read_input(std::io::stdin().lock(), sender));
     }
     let triggers = Triggers::new(&script);
-    if !triggers.is_empty() {
-        match hook_input(triggers.use_mouse()) {
-            Ok(hooks) => LISTENING.set(Some(Listening { triggers, events: sender, hooks })),
+    if !triggers.is_empty() || !script.held_keys.is_empty() {
+        input::HELD.iter().for_each(|key| key.store(false, Ordering::Relaxed));
+        let events = (!triggers.is_empty()).then_some(sender);
+        match hook_input(triggers.use_mouse() || script.held_keys.iter().any(|&key| key <= 6)) {
+            Ok(hooks) => LISTENING.set(Some(Listening { triggers, events, hooks })),
             Err(e) => return error(hwnd, &e),
         }
     }
@@ -355,7 +358,8 @@ fn stop_listening() {
 fn trigger(key: Key, down: bool) -> bool {
     let reaction = LISTENING.with_borrow_mut(|l| {
         let l = l.as_mut()?;
-        Some((l.triggers.key_event(key, down), l.events.clone()))
+        input::HELD[usize::from(key)].store(down, Ordering::Relaxed);
+        Some((l.triggers.key_event(key, down), l.events.clone()?))
     });
     // A failed send means the script has ended, and these hooks are about to go too.
     match reaction {

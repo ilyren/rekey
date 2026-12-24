@@ -1,6 +1,7 @@
 //! The .rekey text format.
 
 use crate::expr::{Expr, Value, is_name};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::{replace, take};
 
@@ -80,7 +81,7 @@ pub fn key_name(key: Key) -> String {
     }
 }
 
-fn parse_key(name: &str) -> Result<Key, String> {
+pub fn parse_key(name: &str) -> Result<Key, String> {
     let name = name.to_lowercase();
     (1..0x200).find(|&k| key_name(k) == name).ok_or_else(|| format!("unknown key '{name}'"))
 }
@@ -107,6 +108,8 @@ pub struct Script {
     /// From, to.
     pub remaps: Vec<(Key, Key)>,
     pub functions: HashMap<String, Function>,
+    /// Keys that `held` asks for.
+    pub held_keys: Vec<Key>,
 }
 
 /// Reads a script line by line.
@@ -117,6 +120,7 @@ pub struct Parser {
     hotkeys: Vec<Hotkey>,
     remaps: Vec<(Key, Key)>,
     functions: HashMap<String, Function>,
+    held_keys: RefCell<Vec<Key>>,
     /// Blocks we are inside of. Each keeps the commands that came before it until its `end`.
     outer: Vec<Open>,
 }
@@ -153,12 +157,12 @@ impl Parser {
             && !COMMANDS.contains(&name.trim_end())
             && !value.starts_with('=')
         {
-            return self.push(Cmd::Set(name.trim_end().into(), Expr::parse(uncomment(value))?));
+            return self.push(Cmd::Set(name.trim_end().into(), self.expr(uncomment(value))?));
         }
         if let Some((name, _)) = line.split_once('(')
             && can_name_function(name.trim_end())
         {
-            return match Expr::parse(uncomment(line))? {
+            return match self.expr(uncomment(line))? {
                 call @ Expr::Call(..) => self.push(Cmd::Call(call)),
                 _ => Err(format!("can't understand '{}'", line.trim_end())),
             };
@@ -169,8 +173,8 @@ impl Parser {
         let name = name.to_lowercase();
         match (name.as_str(), split_args(code).as_slice()) {
             ("move" | "moveby", [x, y, ms @ ..]) if ms.len() < 2 => {
-                let (x, y) = (Expr::parse(x)?, Expr::parse(y)?);
-                let ms = ms.first().map(|ms| Expr::parse(ms)).transpose()?;
+                let (x, y) = (self.expr(x)?, self.expr(y)?);
+                let ms = ms.first().map(|ms| self.expr(ms)).transpose()?;
                 self.push(if name == "move" { Cmd::Move(x, y, ms) } else { Cmd::MoveBy(x, y, ms) })
             }
             ("move" | "moveby", _) => Err(format!("{name} needs x and y. Put math in parentheses: {name} (x + 10) y")),
@@ -202,26 +206,26 @@ impl Parser {
                 if !matches!(self.outer.first(), Some(Open { kind: Kind::Function(..), .. })) {
                     return Err("'return' only works inside a function".into());
                 }
-                self.push(Cmd::Return(Expr::parse(if code.is_empty() { "0" } else { code })?))
+                self.push(Cmd::Return(self.expr(if code.is_empty() { "0" } else { code })?))
             }
-            ("type", _) => self.push(Cmd::Type(Expr::parse_template(rest)?)),
-            ("scroll", _) => self.push(Cmd::Scroll(Expr::parse(code)?)),
-            ("hscroll", _) => self.push(Cmd::HScroll(Expr::parse(code)?)),
-            ("wait", _) => self.push(Cmd::Wait(Expr::parse(code)?)),
+            ("type", _) => self.push(Cmd::Type(self.watch(Expr::parse_template(rest)?))),
+            ("scroll", _) => self.push(Cmd::Scroll(self.expr(code)?)),
+            ("hscroll", _) => self.push(Cmd::HScroll(self.expr(code)?)),
+            ("wait", _) => self.push(Cmd::Wait(self.expr(code)?)),
             ("repeat", []) => self.open(Kind::Repeat(None)),
-            ("repeat", _) => self.open(Kind::Repeat(Some(Expr::parse(code)?))),
-            ("while", _) => self.open(Kind::While(Expr::parse(code)?)),
+            ("repeat", _) => self.open(Kind::Repeat(Some(self.expr(code)?))),
+            ("while", _) => self.open(Kind::While(self.expr(code)?)),
             ("for", [name, "in", ..]) if is_name(name) && !COMMANDS.contains(name) => {
-                let range = Expr::parse(code.split_once(" in ").map_or("", |(_, range)| range))?;
+                let range = self.expr(code.split_once(" in ").map_or("", |(_, range)| range))?;
                 if !range.is_range() {
                     return Err("'for' needs a range: for i in 1..10".into());
                 }
                 self.open(Kind::For(name.to_string(), range))
             }
             ("for", _) => Err("'for' looks like this: for i in 1..10".into()),
-            ("if", _) => self.open(Kind::If { done: vec![], condition: Some(Expr::parse(code)?) }),
+            ("if", _) => self.open(Kind::If { done: vec![], condition: Some(self.expr(code)?) }),
             ("else", []) => self.next_branch(None),
-            ("else", ["if", ..]) => self.next_branch(Some(Expr::parse(&code["if".len()..])?)),
+            ("else", ["if", ..]) => self.next_branch(Some(self.expr(&code["if".len()..])?)),
             ("break", []) => {
                 let is_loop = |o: &Open| matches!(o.kind, Kind::Repeat(_) | Kind::While(_) | Kind::For(..));
                 if !self.outer.iter().any(is_loop) {
@@ -234,10 +238,22 @@ impl Parser {
         }
     }
 
+    fn expr(&self, s: &str) -> Result<Expr, String> {
+        Ok(self.watch(Expr::parse(s)?))
+    }
+
+    fn watch(&self, expr: Expr) -> Expr {
+        expr.held_keys(&mut self.held_keys.borrow_mut());
+        expr
+    }
+
     /// The commands so far, unless a block is still open. For running input as it comes in.
     pub fn take_ready(&mut self) -> Result<Option<Block>, String> {
         if !self.hotkeys.is_empty() || !self.remaps.is_empty() || !self.functions.is_empty() {
             return Err("'on', 'remap' and 'function' only work in the script itself".into());
+        }
+        if !self.held_keys.borrow().is_empty() {
+            return Err("'held' only works in the script itself. Input can call a function that uses it".into());
         }
         let ready = self.outer.is_empty() && !self.cmds.is_empty();
         Ok(ready.then(|| take(&mut self.cmds)))
@@ -247,9 +263,13 @@ impl Parser {
     pub fn finish(mut self) -> Result<Script, String> {
         match self.outer.pop() {
             Some(open) => Err(format!("Line {}: this block has no 'end'", open.line)),
-            None => {
-                Ok(Script { main: self.cmds, hotkeys: self.hotkeys, remaps: self.remaps, functions: self.functions })
-            }
+            None => Ok(Script {
+                main: self.cmds,
+                hotkeys: self.hotkeys,
+                remaps: self.remaps,
+                functions: self.functions,
+                held_keys: self.held_keys.into_inner(),
+            }),
         }
     }
 
@@ -300,7 +320,7 @@ impl Parser {
 }
 
 fn can_name_function(s: &str) -> bool {
-    is_name(s) && !COMMANDS.contains(&s.to_lowercase().as_str())
+    s != "held" && is_name(s) && !COMMANDS.contains(&s.to_lowercase().as_str())
 }
 
 /// The name and parameters in `add(a, b)`.
@@ -318,7 +338,7 @@ fn parse_combo(s: &str) -> Result<Vec<Key>, String> {
     s.split('+').map(parse_key).collect()
 }
 
-fn check_trigger(key: Key) -> Result<(), String> {
+pub fn check_trigger(key: Key) -> Result<(), String> {
     match key_name(key).as_str() {
         name @ ("f9" | "f10") => Err(format!("{name} controls rekey, so scripts can't take it over")),
         _ => Ok(()),
@@ -378,6 +398,8 @@ mod tests {
             ("jump", "Line 1: can't understand 'jump'"),
             ("wait = 5", "Line 1: unexpected '='"),
             ("if 1\nbreak\nend", "Line 2: 'break' only works inside repeat, while and for"),
+            ("if held(foo)\nend", "Line 1: unknown key 'foo'"),
+            ("if held(f9)\nend", "Line 1: f9 controls rekey, so scripts can't take it over"),
             ("return 1", "Line 1: 'return' only works inside a function"),
             ("function f(1)\nend", "Line 1: 'function' looks like this: function add(a, b)"),
             ("function wait(a)\nend", "Line 1: 'function' looks like this: function add(a, b)"),

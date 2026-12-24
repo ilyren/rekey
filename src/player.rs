@@ -26,6 +26,8 @@ pub trait System {
     fn cursor(&self) -> (i32, i32);
     /// The key that types this character, and whether it needs Shift.
     fn key_for(&self, c: char) -> Option<(Key, bool)>;
+    /// Whether the user holds this key. Keys that scripts press don't count.
+    fn is_held(&self, key: Key) -> bool;
 }
 
 /// Things that happen while a script runs.
@@ -470,6 +472,10 @@ impl Context for Player<'_> {
             _ => Value::Num(0.0),
         })
     }
+
+    fn is_held(&self, key: Key) -> bool {
+        self.system.is_held(key)
+    }
 }
 
 #[cfg(test)]
@@ -497,6 +503,10 @@ mod tests {
                 '!' => Some((0x31, true)),
                 _ => None,
             }
+        }
+
+        fn is_held(&self, key: Key) -> bool {
+            key == 0x35
         }
     }
 
@@ -687,6 +697,10 @@ mod tests {
         for (input, error) in [
             ("type a\nfoo\ntype b", "Input line 2: can't understand 'foo'"),
             ("on x\nend", "Input line 2: 'on', 'remap' and 'function' only work in the script itself"),
+            (
+                "if held(a)\nend",
+                "Input line 1: 'held' only works in the script itself. Input can call a function that uses it",
+            ),
             ("repeat 2", "Input: Line 1: this block has no 'end'"),
             ("wait y", "Line 1: (of the input) unknown variable 'y'"),
         ] {

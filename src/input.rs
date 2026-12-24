@@ -3,11 +3,15 @@
 use crate::player::{Action, System};
 use crate::script::{EXT, Key};
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub struct Windows;
+
+/// The keys the user holds, kept up to date by the input hooks. Windows itself also counts keys that scripts press.
+pub static HELD: [AtomicBool; 0x200] = [const { AtomicBool::new(false) }; 0x200];
 
 impl System for Windows {
     fn send(&mut self, action: Action) -> Result<(), String> {
@@ -18,6 +22,10 @@ impl System for Windows {
         let mut point = POINT::default();
         unsafe { GetCursorPos(&mut point) };
         (point.x, point.y)
+    }
+
+    fn is_held(&self, key: Key) -> bool {
+        HELD[usize::from(key)].load(Ordering::Relaxed)
     }
 
     fn key_for(&self, c: char) -> Option<(Key, bool)> {
