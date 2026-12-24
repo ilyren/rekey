@@ -1,0 +1,318 @@
+//! Values and expressions: numbers, text, variables, math, comparisons and ranges.
+
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::fmt;
+use std::hash::BuildHasher;
+
+pub type Vars = HashMap<String, Value>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Num(f64),
+    Text(String),
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Value::Num(n) => write!(f, "{n}"),
+            Value::Text(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+impl Value {
+    pub fn num(&self) -> Result<f64, String> {
+        match self {
+            Value::Num(n) => Ok(*n),
+            Value::Text(s) => Err(format!("\"{s}\" is not a number")),
+        }
+    }
+
+    pub fn is_true(&self) -> bool {
+        match self {
+            Value::Num(n) => *n != 0.0,
+            Value::Text(s) => !s.is_empty(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Value(Value),
+    Var(String),
+    Neg(Box<Expr>),
+    Not(Box<Expr>),
+    Op(&'static str, Box<Expr>, Box<Expr>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Token<'a> {
+    Num(f64),
+    Text(&'a str),
+    /// A variable, or an operator that is a word.
+    Name(&'a str),
+    Symbol(&'static str),
+}
+
+const SYMBOLS: [&str; 14] = ["..", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%", "(", ")"];
+
+/// Operators from loosest to tightest.
+const LEVELS: [&[&str]; 6] =
+    [&["or"], &["and"], &["==", "!=", "<=", ">=", "<", ">", "in"], &[".."], &["+", "-"], &["*", "/", "%"]];
+const COMPARE: usize = 2;
+
+pub fn is_name(s: &str) -> bool {
+    let reserved = ["and", "or", "not", "in", "true", "false"];
+    s.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && !reserved.contains(&s)
+}
+
+fn tokenize(mut s: &str) -> Result<Vec<Token<'_>>, String> {
+    let mut tokens = Vec::new();
+    loop {
+        s = s.trim_start();
+        let Some(c) = s.chars().next() else { return Ok(tokens) };
+        let len;
+        if c == '"' {
+            let end = s[1..].find('"').ok_or("missing closing \"")?;
+            tokens.push(Token::Text(&s[1..1 + end]));
+            len = end + 2;
+        } else if c.is_ascii_digit() {
+            let digits = |s: &str| s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+            let whole = digits(s);
+            // "1..5" is a range, "1.5" a number.
+            let fraction = s[whole..].strip_prefix('.').map_or(0, digits);
+            len = if fraction > 0 { whole + 1 + fraction } else { whole };
+            tokens.push(Token::Num(s[..len].parse().map_err(|_| format!("bad number '{}'", &s[..len]))?));
+        } else if c.is_alphabetic() || c == '_' {
+            len = s.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(s.len());
+            tokens.push(Token::Name(&s[..len]));
+        } else {
+            let symbol = SYMBOLS.into_iter().find(|&y| s.starts_with(y));
+            let symbol = symbol.ok_or_else(|| format!("unexpected '{c}'"))?;
+            len = symbol.len();
+            tokens.push(Token::Symbol(symbol));
+        }
+        s = &s[len..];
+    }
+}
+
+struct Tokens<'a>(std::iter::Peekable<std::vec::IntoIter<Token<'a>>>);
+
+impl Tokens<'_> {
+    /// Takes the next token if it is one of these operators.
+    fn take(&mut self, ops: &[&'static str]) -> Option<&'static str> {
+        let (Token::Name(next) | Token::Symbol(next)) = *self.0.peek()? else { return None };
+        let op = ops.iter().find(|&&op| op == next)?;
+        self.0.next();
+        Some(op)
+    }
+
+    fn binary(&mut self, level: usize) -> Result<Expr, String> {
+        let Some(ops) = LEVELS.get(level) else { return self.unary() };
+        if level == COMPARE && self.take(&["not"]).is_some() {
+            return Ok(Expr::Not(Box::new(self.binary(level)?)));
+        }
+        let mut left = self.binary(level + 1)?;
+        while let Some(op) = self.take(ops) {
+            let right = self.binary(level + 1)?;
+            if op == "in" && !right.is_range() {
+                return Err("'in' needs a range, such as 1..10".into());
+            }
+            left = Expr::Op(op, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn unary(&mut self) -> Result<Expr, String> {
+        if self.take(&["-"]).is_some() {
+            return Ok(Expr::Neg(Box::new(self.unary()?)));
+        }
+        if self.take(&["("]).is_some() {
+            let inner = self.binary(0)?;
+            return self.take(&[")"]).map(|_| inner).ok_or("missing ')'".into());
+        }
+        match self.0.next() {
+            Some(Token::Num(n)) => Ok(Expr::Value(Value::Num(n))),
+            Some(Token::Text(s)) => Ok(Expr::Value(Value::Text(s.into()))),
+            Some(Token::Name("true")) => Ok(Expr::Value(Value::Num(1.0))),
+            Some(Token::Name("false")) => Ok(Expr::Value(Value::Num(0.0))),
+            Some(Token::Name(name)) if is_name(name) => Ok(Expr::Var(name.into())),
+            Some(Token::Name(s) | Token::Symbol(s)) => Err(format!("expected a value, found '{s}'")),
+            None => Err("expected a value".into()),
+        }
+    }
+}
+
+impl Expr {
+    pub fn parse(s: &str) -> Result<Expr, String> {
+        let mut tokens = Tokens(tokenize(s)?.into_iter().peekable());
+        let expr = tokens.binary(0)?;
+        match tokens.0.next() {
+            None => Ok(expr),
+            Some(_) => Err(format!("can't understand '{}'", s.trim())),
+        }
+    }
+
+    /// Text with {expressions} in it. "{{" is a plain "{".
+    pub fn parse_template(mut s: &str) -> Result<Expr, String> {
+        let text = |s: &str| Expr::Value(Value::Text(s.into()));
+        let mut all = text("");
+        let mut add = |part| {
+            let before = std::mem::replace(&mut all, text(""));
+            all = Expr::Op("+", Box::new(before), Box::new(part));
+        };
+        while let Some(i) = s.find('{') {
+            add(text(&s[..i]));
+            s = &s[i + 1..];
+            if let Some(rest) = s.strip_prefix('{') {
+                add(text("{"));
+                s = rest;
+            } else {
+                let (inner, rest) = s.split_once('}').ok_or("'{' without '}'. Write {{ to type a {")?;
+                add(Expr::parse(inner)?);
+                s = rest;
+            }
+        }
+        add(text(s));
+        Ok(all)
+    }
+
+    pub fn is_range(&self) -> bool {
+        matches!(self, Expr::Op("..", ..))
+    }
+
+    /// Both ends of a range, lowest first.
+    pub fn range(&self, vars: &Vars) -> Result<(f64, f64), String> {
+        let Expr::Op("..", a, b) = self else { return Err("expected a range, such as 1..10".into()) };
+        let (a, b) = (a.eval(vars)?.num()?, b.eval(vars)?.num()?);
+        Ok((a.min(b), a.max(b)))
+    }
+
+    pub fn eval(&self, vars: &Vars) -> Result<Value, String> {
+        let (op, a, b) = match self {
+            Expr::Value(v) => return Ok(v.clone()),
+            Expr::Var(name) => {
+                return vars.get(name).cloned().ok_or_else(|| format!("unknown variable '{name}'"));
+            }
+            Expr::Neg(e) => return Ok(Value::Num(-e.eval(vars)?.num()?)),
+            Expr::Not(e) => return Ok(truth(!e.eval(vars)?.is_true())),
+            Expr::Op(op, a, b) => (*op, a, b),
+        };
+        match op {
+            "and" => return Ok(truth(a.eval(vars)?.is_true() && b.eval(vars)?.is_true())),
+            "or" => return Ok(truth(a.eval(vars)?.is_true() || b.eval(vars)?.is_true())),
+            // A range used as a value picks a random number from it.
+            ".." => {
+                let (low, high) = self.range(vars)?;
+                let whole = low.fract() == 0.0 && high.fract() == 0.0;
+                return Ok(Value::Num(if whole {
+                    low + (random() * (high - low + 1.0)).floor()
+                } else {
+                    low + random() * (high - low)
+                }));
+            }
+            "in" => {
+                let (n, (low, high)) = (a.eval(vars)?.num()?, b.range(vars)?);
+                return Ok(truth(low <= n && n <= high));
+            }
+            _ => {}
+        }
+        let (a, b) = (a.eval(vars)?, b.eval(vars)?);
+        match (op, &a, &b) {
+            ("==", ..) => return Ok(truth(a == b)),
+            ("!=", ..) => return Ok(truth(a != b)),
+            ("+", Value::Text(_), _) | ("+", _, Value::Text(_)) => return Ok(Value::Text(format!("{a}{b}"))),
+            _ => {}
+        }
+        let (a, b) = (a.num()?, b.num()?);
+        Ok(match op {
+            "<" => truth(a < b),
+            ">" => truth(a > b),
+            "<=" => truth(a <= b),
+            ">=" => truth(a >= b),
+            "+" => Value::Num(a + b),
+            "-" => Value::Num(a - b),
+            "*" => Value::Num(a * b),
+            _ if b == 0.0 => return Err("can't divide by zero".into()),
+            "/" => Value::Num(a / b),
+            _ => Value::Num(a.rem_euclid(b)),
+        })
+    }
+}
+
+fn truth(b: bool) -> Value {
+    Value::Num(b.into())
+}
+
+/// From 0 up to but not including 1. The standard library has no random numbers, but its hasher is randomly seeded.
+fn random() -> f64 {
+    (RandomState::new().hash_one(0) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval(s: &str) -> Result<String, String> {
+        let vars = Vars::from([("x".into(), Value::Num(5.0)), ("name".into(), Value::Text("bob".into()))]);
+        Ok(Expr::parse(s)?.eval(&vars)?.to_string())
+    }
+
+    #[test]
+    fn evaluates() {
+        for (s, expected) in [
+            ("1 + 2 * 3", "7"),
+            ("(1 + 2) * 3", "9"),
+            ("10 - 3 - 2", "5"),
+            ("-x + 0.5", "-4.5"),
+            ("-7 % 5", "3"),
+            ("1 + 1 == 2 and not x < 3", "1"),
+            ("x in 1..5", "1"),
+            ("not x in 1..x-1", "1"),
+            ("false or name == \"bob\"", "1"),
+            ("\"hi \" + name + x", "hi bob5"),
+            ("\"5\" == x", "0"),
+            // The right side would fail if it ran.
+            ("true or nope", "1"),
+        ] {
+            assert_eq!(eval(s).as_deref(), Ok(expected), "{s}");
+        }
+    }
+
+    #[test]
+    fn explains_errors() {
+        for (s, expected) in [
+            ("nope", "unknown variable 'nope'"),
+            ("name * 2", "\"bob\" is not a number"),
+            ("1 / 0", "can't divide by zero"),
+            ("1 +", "expected a value"),
+            ("(1", "missing ')'"),
+            ("1 2", "can't understand '1 2'"),
+            ("x in 5", "'in' needs a range, such as 1..10"),
+            ("\"a", "missing closing \""),
+            ("1 & 2", "unexpected '&'"),
+        ] {
+            assert_eq!(eval(s), Err(expected.to_string()), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_range_picks_every_whole_number_in_it() {
+        let mut seen: Vec<String> = (0..500).map(|_| eval("3..1").unwrap()).collect();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen, ["1", "2", "3"]);
+        assert!((0.5..=1.5).contains(&eval("0.5..1.5").unwrap().parse().unwrap()));
+    }
+
+    #[test]
+    fn templates() {
+        let text = |s| Expr::parse_template(s)?.eval(&Vars::from([("x".into(), Value::Num(5.0))]));
+        assert_eq!(text(" a {x + 1}{{b} "), Ok(Value::Text(" a 6{b} ".into())));
+        assert!(text("{x").is_err());
+    }
+}

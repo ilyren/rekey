@@ -1,5 +1,6 @@
 //! Runs a parsed script. Knows nothing about Windows, so it can be tested anywhere.
 
+use crate::expr::{Expr, Vars};
 use crate::script::{Cmd, Key};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
@@ -26,15 +27,18 @@ pub struct Player<'a> {
     /// When the next command is due. Waits add to this, so timing errors don't build up.
     due: Instant,
     held: Vec<Key>,
+    vars: Vars,
+    /// The line being run, for error messages.
+    line: usize,
 }
 
 impl<'a> Player<'a> {
     pub fn new(stop: &'a AtomicBool, send: &'a mut dyn FnMut(Action) -> Result<(), String>) -> Self {
-        Player { stop, send, due: Instant::now(), held: Vec::new() }
+        Player { stop, send, due: Instant::now(), held: Vec::new(), vars: Vars::new(), line: 0 }
     }
 
-    pub fn play(&mut self, cmds: &[Cmd]) -> Result<(), String> {
-        let result = self.run(cmds);
+    pub fn play(&mut self, script: &[(usize, Cmd)]) -> Result<(), String> {
+        let result = self.run(script).map_err(|e| format!("Line {}: {e}", self.line));
         // Never leave keys stuck down, even if the script was stopped halfway.
         let held = std::mem::take(&mut self.held);
         let released = held.iter().rev().try_for_each(|&key| (self.send)(Action::Key(key, false)));
@@ -45,32 +49,68 @@ impl<'a> Player<'a> {
         self.stop.load(Ordering::Relaxed)
     }
 
-    fn run(&mut self, cmds: &[Cmd]) -> Result<(), String> {
-        for cmd in cmds {
+    fn run(&mut self, block: &[(usize, Cmd)]) -> Result<(), String> {
+        for (line, cmd) in block {
             if self.stopped() {
                 break;
             }
+            self.line = *line;
             match cmd {
-                Cmd::Move(x, y) => (self.send)(Action::Move(*x, *y))?,
+                Cmd::Set(name, value) => {
+                    let value = value.eval(&self.vars)?;
+                    self.vars.insert(name.clone(), value);
+                }
+                Cmd::Move(x, y) => {
+                    let (x, y) = (self.num(x)?, self.num(y)?);
+                    (self.send)(Action::Move(x.round() as i32, y.round() as i32))?;
+                }
                 Cmd::Down(key) => self.key(*key, true)?,
                 Cmd::Up(key) => self.key(*key, false)?,
-                Cmd::Scroll(delta) => (self.send)(Action::Scroll(*delta))?,
-                Cmd::HScroll(delta) => (self.send)(Action::HScroll(*delta))?,
-                Cmd::Type(text) => (self.send)(Action::Type(text))?,
-                Cmd::Wait(ms) => self.wait(*ms),
-                Cmd::Repeat(count, body) => {
-                    let mut done = 0;
-                    while count.is_none_or(|n| done < n) && !self.stopped() {
-                        let start = Instant::now();
-                        self.run(body)?;
-                        if count.is_none() && start.elapsed() < MIN_PASS {
-                            sleep(MIN_PASS);
-                            self.due = Instant::now();
+                Cmd::Scroll(notches) => {
+                    let delta = self.num(notches)? * 120.0;
+                    (self.send)(Action::Scroll(delta.round() as i32))?;
+                }
+                Cmd::HScroll(notches) => {
+                    let delta = self.num(notches)? * 120.0;
+                    (self.send)(Action::HScroll(delta.round() as i32))?;
+                }
+                Cmd::Type(text) => (self.send)(Action::Type(&text.eval(&self.vars)?.to_string()))?,
+                Cmd::Wait(ms) => {
+                    let ms = self.num(ms)?;
+                    if ms < 0.0 {
+                        return Err(format!("can't wait {ms} ms"));
+                    }
+                    self.wait(ms);
+                }
+                Cmd::Repeat(None, body) => {
+                    while !self.stopped() {
+                        self.endless_pass(body)?;
+                    }
+                }
+                Cmd::Repeat(Some(count), body) => {
+                    let count = self.num(count)? as u64;
+                    for _ in 0..count {
+                        if self.stopped() {
+                            break;
                         }
-                        done = done.saturating_add(1);
+                        self.run(body)?;
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn num(&self, expr: &Expr) -> Result<f64, String> {
+        expr.eval(&self.vars)?.num()
+    }
+
+    fn endless_pass(&mut self, body: &[(usize, Cmd)]) -> Result<(), String> {
+        let start = Instant::now();
+        self.run(body)?;
+        if start.elapsed() < MIN_PASS {
+            sleep(MIN_PASS);
+            self.due = Instant::now();
         }
         Ok(())
     }
@@ -84,12 +124,13 @@ impl<'a> Player<'a> {
         Ok(())
     }
 
-    fn wait(&mut self, ms: u32) {
+    fn wait(&mut self, ms: f64) {
         let now = Instant::now();
         if now > self.due + MAX_CATCH_UP {
             self.due = now;
         }
-        self.due += Duration::from_millis(ms.into());
+        // Longer than 49 days is as good as forever, and can't overflow.
+        self.due += Duration::from_secs_f64(ms.min(u32::MAX.into()) / 1000.0);
         while !self.stopped() {
             let left = self.due.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -107,13 +148,17 @@ mod tests {
 
     /// Runs a script and lists what it sent.
     fn play(text: &str) -> Vec<String> {
+        try_play(text).unwrap()
+    }
+
+    fn try_play(text: &str) -> Result<Vec<String>, String> {
         let mut sent = Vec::new();
         let mut send = |action: Action| {
             sent.push(format!("{action:?}"));
             Ok(())
         };
-        Player::new(&AtomicBool::new(false), &mut send).play(&parse(text).unwrap()).unwrap();
-        sent
+        Player::new(&AtomicBool::new(false), &mut send).play(&parse(text)?)?;
+        Ok(sent)
     }
 
     #[test]
@@ -122,6 +167,36 @@ mod tests {
             play("down shift\ndown a\nup a"),
             ["Key(160, true)", "Key(65, true)", "Key(65, false)", "Key(160, false)"]
         );
+    }
+
+    #[test]
+    fn runs_a_handwritten_script() {
+        let text = "# demo\r\n\r\n  MOVE -10 20 # comment\r\npress ctrl+c\r\nscroll -0.5\r\nhscroll 1\r\ntype hi  #1 {{x} \r\n";
+        assert_eq!(
+            play(text),
+            [
+                "Move(-10, 20)",
+                "Key(162, true)",
+                "Key(67, true)",
+                "Key(67, false)",
+                "Key(162, false)",
+                "Scroll(-60)",
+                "HScroll(120)",
+                "Type(\"hi  #1 {x} \")",
+            ]
+        );
+    }
+
+    #[test]
+    fn variables() {
+        let text = "x=5 # five\nname = \"a # b\"\nrepeat 2\nx = x * 2\nend\nmove (x + 1) -x\ntype {name}: {x}";
+        assert_eq!(play(text), ["Move(21, -20)", "Type(\"a # b: 20\")"]);
+    }
+
+    #[test]
+    fn errors_while_running_name_the_line() {
+        assert_eq!(try_play("x = 1\ntype {y}"), Err("Line 2: unknown variable 'y'".into()));
+        assert_eq!(try_play("repeat 1\nwait 0 - 5\nend"), Err("Line 2: can't wait -5 ms".into()));
     }
 
     /// Runs a script whose every action takes `slow` ms, and returns the total time.

@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod expr;
 #[cfg(windows)]
 mod input;
 mod player;

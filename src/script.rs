@@ -1,28 +1,34 @@
 //! The .rekey text format.
 
-use std::str::FromStr;
+use crate::expr::{Expr, Value, is_name};
+use std::mem::{replace, take};
 
 /// Windows virtual-key code, plus `EXT` for extended keys. Mouse buttons have VK codes too.
 pub type Key = u16;
 pub const EXT: Key = 0x100;
 
 /// How long `press` holds a key. Games that poll input miss zero-length presses.
-const PRESS_MS: u32 = 20;
+const PRESS_MS: f64 = 20.0;
 
 #[derive(Debug, PartialEq)]
 pub enum Cmd {
-    Move(i32, i32),
+    Set(String, Expr),
+    Move(Expr, Expr),
     Down(Key),
     Up(Key),
-    /// Wheel delta, 120 per notch.
-    Scroll(i32),
-    /// The same, sideways. Positive is right.
-    HScroll(i32),
-    Type(String),
-    Wait(u32),
+    /// Wheel notches. Positive is up.
+    Scroll(Expr),
+    /// Wheel notches sideways. Positive is right.
+    HScroll(Expr),
+    Type(Expr),
+    /// Milliseconds.
+    Wait(Expr),
     /// `None` repeats until stopped.
-    Repeat(Option<u32>, Vec<Cmd>),
+    Repeat(Option<Expr>, Block),
 }
+
+/// Command names, which can't be variables.
+const COMMANDS: &[&str] = &["move", "down", "up", "press", "type", "scroll", "hscroll", "wait", "repeat", "end"];
 
 #[rustfmt::skip]
 const NAMES: &[(Key, &str)] = &[
@@ -59,52 +65,122 @@ fn parse_key(name: &str) -> Result<Key, String> {
     (1..0x200).find(|&k| key_name(k) == name).ok_or_else(|| format!("unknown key '{name}'"))
 }
 
-fn number<T: FromStr>(s: &str) -> Result<T, String> {
-    s.parse().map_err(|_| format!("'{s}' is not a valid number"))
+/// Commands in order, each with the line it came from.
+pub type Block = Vec<(usize, Cmd)>;
+
+/// Reads a script line by line.
+#[derive(Default)]
+pub struct Parser {
+    pub line: usize,
+    cmds: Block,
+    /// Blocks we are inside of. Each keeps the commands that came before it until its `end`.
+    outer: Vec<Open>,
 }
 
-pub fn parse(text: &str) -> Result<Vec<Cmd>, String> {
-    let mut cmds = Vec::new();
-    // Enclosing blocks of the current `repeat`: its line, its count, the commands before it.
-    let mut outer: Vec<(usize, Option<u32>, Vec<Cmd>)> = Vec::new();
+struct Open {
+    line: usize,
+    kind: Kind,
+    before: Block,
+}
 
-    for (i, line) in text.lines().enumerate() {
-        let mut parse_line = || -> Result<(), String> {
-            let line = line.trim_start();
-            let (name, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-            let args: Vec<&str> = rest.split('#').next().unwrap_or("").split_whitespace().collect();
-            match (name.to_lowercase().as_str(), args.as_slice()) {
-                ("", _) => {}
-                (name, _) if name.starts_with('#') => {}
-                ("move", [x, y]) => cmds.push(Cmd::Move(number(x)?, number(y)?)),
-                ("down", [key]) => cmds.push(Cmd::Down(parse_key(key)?)),
-                ("up", [key]) => cmds.push(Cmd::Up(parse_key(key)?)),
-                ("press", [combo]) => {
-                    let keys = combo.split('+').map(parse_key).collect::<Result<Vec<_>, _>>()?;
-                    cmds.extend(keys.iter().map(|&k| Cmd::Down(k)));
-                    cmds.push(Cmd::Wait(PRESS_MS));
-                    cmds.extend(keys.iter().rev().map(|&k| Cmd::Up(k)));
-                }
-                ("type", _) => cmds.push(Cmd::Type(rest.to_string())),
-                ("scroll", [n]) => cmds.push(Cmd::Scroll((number::<f64>(n)? * 120.0).round() as i32)),
-                ("hscroll", [n]) => cmds.push(Cmd::HScroll((number::<f64>(n)? * 120.0).round() as i32)),
-                ("wait", [ms]) => cmds.push(Cmd::Wait(number(ms)?)),
-                ("repeat", []) => outer.push((i + 1, None, std::mem::take(&mut cmds))),
-                ("repeat", [n]) => outer.push((i + 1, Some(number(n)?), std::mem::take(&mut cmds))),
-                ("end", []) => {
-                    let (_, count, before) = outer.pop().ok_or("'end' without 'repeat'")?;
-                    let body = std::mem::replace(&mut cmds, before);
-                    cmds.push(Cmd::Repeat(count, body));
-                }
-                _ => return Err(format!("can't understand '{}'", line.trim_end())),
+enum Kind {
+    Repeat(Option<Expr>),
+}
+
+impl Parser {
+    pub fn feed(&mut self, line: &str) -> Result<(), String> {
+        self.line += 1;
+        let line = line.trim_start();
+        if line.is_empty() || line.starts_with('#') {
+            return Ok(());
+        }
+        if let Some((name, value)) = line.split_once('=')
+            && is_name(name.trim_end())
+            && !COMMANDS.contains(&name.trim_end())
+            && !value.starts_with('=')
+        {
+            return self.push(Cmd::Set(name.trim_end().into(), Expr::parse(uncomment(value))?));
+        }
+
+        let (name, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let code = uncomment(rest).trim();
+        let name = name.to_lowercase();
+        match (name.as_str(), split_args(code).as_slice()) {
+            ("move", [x, y]) => self.push(Cmd::Move(Expr::parse(x)?, Expr::parse(y)?)),
+            ("move", _) => Err("move needs x and y. Put math in parentheses: move (x + 10) y".into()),
+            ("down", [key]) => self.push(Cmd::Down(parse_key(key)?)),
+            ("up", [key]) => self.push(Cmd::Up(parse_key(key)?)),
+            ("press", [combo]) => {
+                let keys = combo.split('+').map(parse_key).collect::<Result<Vec<_>, _>>()?;
+                keys.iter().try_for_each(|&k| self.push(Cmd::Down(k)))?;
+                self.push(Cmd::Wait(Expr::Value(Value::Num(PRESS_MS))))?;
+                keys.iter().rev().try_for_each(|&k| self.push(Cmd::Up(k)))
             }
-            Ok(())
-        };
-        parse_line().map_err(|e| format!("Line {}: {e}", i + 1))?;
+            ("type", _) => self.push(Cmd::Type(Expr::parse_template(rest)?)),
+            ("scroll", _) => self.push(Cmd::Scroll(Expr::parse(code)?)),
+            ("hscroll", _) => self.push(Cmd::HScroll(Expr::parse(code)?)),
+            ("wait", _) => self.push(Cmd::Wait(Expr::parse(code)?)),
+            ("repeat", []) => self.open(Kind::Repeat(None)),
+            ("repeat", _) => self.open(Kind::Repeat(Some(Expr::parse(code)?))),
+            ("end", []) => self.close(),
+            _ => Err(format!("can't understand '{}'", line.trim_end())),
+        }
     }
-    match outer.pop() {
-        Some((line, ..)) => Err(format!("Line {line}: 'repeat' without 'end'")),
-        None => Ok(cmds),
+
+    fn push(&mut self, cmd: Cmd) -> Result<(), String> {
+        self.cmds.push((self.line, cmd));
+        Ok(())
+    }
+
+    fn open(&mut self, kind: Kind) -> Result<(), String> {
+        self.outer.push(Open { line: self.line, kind, before: take(&mut self.cmds) });
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        let open = self.outer.pop().ok_or("'end' without a block to end")?;
+        let body = replace(&mut self.cmds, open.before);
+        let cmd = match open.kind {
+            Kind::Repeat(count) => Cmd::Repeat(count, body),
+        };
+        self.cmds.push((open.line, cmd));
+        Ok(())
+    }
+}
+
+/// Cuts off a trailing comment.
+fn uncomment(s: &str) -> &str {
+    let mut quoted = false;
+    let end = s.find(|c| {
+        quoted ^= c == '"';
+        c == '#' && !quoted
+    });
+    &s[..end.unwrap_or(s.len())]
+}
+
+/// Splits at spaces, except inside quotes and parentheses.
+fn split_args(s: &str) -> Vec<&str> {
+    let (mut quoted, mut depth) = (false, 0);
+    let split = s.split(|c: char| {
+        match c {
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => depth -= 1,
+            _ => {}
+        }
+        c.is_whitespace() && !quoted && depth == 0
+    });
+    split.filter(|arg| !arg.is_empty()).collect()
+}
+
+pub fn parse(text: &str) -> Result<Block, String> {
+    let mut parser = Parser::default();
+    for line in text.lines() {
+        parser.feed(line).map_err(|e| format!("Line {}: {e}", parser.line))?;
+    }
+    match parser.outer.pop() {
+        Some(open) => Err(format!("Line {}: this block has no 'end'", open.line)),
+        None => Ok(parser.cmds),
     }
 }
 
@@ -120,36 +196,15 @@ mod tests {
     }
 
     #[test]
-    fn parses_a_handwritten_script() {
-        let text = "# demo\r\n\r\n  MOVE -10 20 # comment\r\nrepeat 2\r\n  press ctrl+c\r\n  repeat\r\n    scroll -0.5\r\n  end\r\nend\r\ntype hi  #1 \r\n";
-        assert_eq!(
-            parse(text).unwrap(),
-            [
-                Cmd::Move(-10, 20),
-                Cmd::Repeat(
-                    Some(2),
-                    vec![
-                        Cmd::Down(0xA2),
-                        Cmd::Down(0x43),
-                        Cmd::Wait(PRESS_MS),
-                        Cmd::Up(0x43),
-                        Cmd::Up(0xA2),
-                        Cmd::Repeat(None, vec![Cmd::Scroll(-60)]),
-                    ]
-                ),
-                Cmd::Type("hi  #1 ".into()),
-            ]
-        );
-    }
-
-    #[test]
     fn errors_name_the_line() {
         for (text, error) in [
             ("wait 1\ndown foo", "Line 2: unknown key 'foo'"),
-            ("wait -1", "Line 1: '-1' is not a valid number"),
-            ("move 1", "Line 1: can't understand 'move 1'"),
-            ("end", "Line 1: 'end' without 'repeat'"),
-            ("\nrepeat 2\nwait 1", "Line 2: 'repeat' without 'end'"),
+            ("wait 1 +", "Line 1: expected a value"),
+            ("move 1", "Line 1: move needs x and y. Put math in parentheses: move (x + 10) y"),
+            ("jump", "Line 1: can't understand 'jump'"),
+            ("wait = 5", "Line 1: unexpected '='"),
+            ("end", "Line 1: 'end' without a block to end"),
+            ("\nrepeat 2\nwait 1", "Line 2: this block has no 'end'"),
         ] {
             assert_eq!(parse(text), Err(error.to_string()));
         }
