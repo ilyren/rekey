@@ -299,11 +299,11 @@ impl<'a> Player<'a> {
                 Cmd::Down(key) => self.key(*key, true)?,
                 Cmd::Up(key) => self.key(*key, false)?,
                 Cmd::Press(keys, hold) => {
-                    let hold = hold.as_ref().map_or(Ok(self.hold), |ms| self.ms(ms))?;
+                    let hold = self.ms_or(hold.as_ref(), self.hold)?;
                     self.press(keys, hold)?;
                 }
                 Cmd::PressNamed(names, hold) => {
-                    let hold = hold.as_ref().map_or(Ok(self.hold), |ms| self.ms(ms))?;
+                    let hold = self.ms_or(hold.as_ref(), self.hold)?;
                     let names = names.eval(self)?.to_string();
                     self.press(&parse_press(&names)?, hold)?;
                 }
@@ -317,8 +317,8 @@ impl<'a> Player<'a> {
                 }
                 Cmd::Type(text, hold, gap) => {
                     let text = text.eval(self)?.to_string();
-                    let hold = hold.as_ref().map_or(Ok(self.hold), |ms| self.ms(ms))?;
-                    let gap = gap.as_ref().map_or(Ok(self.gap), |ms| self.ms(ms))?;
+                    let hold = self.ms_or(hold.as_ref(), self.hold)?;
+                    let gap = self.ms_or(gap.as_ref(), self.gap)?;
                     self.type_text(&text, hold, gap)?;
                 }
                 Cmd::Timing(hold, gap) => (self.hold, self.gap) = (self.ms(hold)?, self.ms(gap)?),
@@ -393,9 +393,13 @@ impl<'a> Player<'a> {
         }
     }
 
+    fn ms_or(&mut self, ms: Option<&Expr>, usual: f64) -> Result<f64, String> {
+        ms.map_or(Ok(usual), |ms| self.ms(ms))
+    }
+
     fn glide(&mut self, x: &Expr, y: &Expr, ms: Option<&Expr>, relative: bool) -> Result<(), String> {
         let (x, y) = (self.num(x)?, self.num(y)?);
-        let ms = ms.map_or(Ok(0.0), |ms| self.ms(ms))?;
+        let ms = self.ms_or(ms, 0.0)?;
         let (x0, y0) = if relative || ms == 0.0 { (0, 0) } else { self.system.cursor() };
         let steps = (ms / GLIDE_STEP_MS).ceil().max(1.0) as u64;
         let mut last = (0, 0);

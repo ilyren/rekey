@@ -13,6 +13,13 @@ from pathlib import Path
 
 user32 = ctypes.windll.user32
 user32.SetProcessDPIAware()
+HWND = ctypes.wintypes.HWND
+user32.FindWindowW.restype = user32.GetDlgItem.restype = HWND
+user32.GetDlgItem.argtypes = [HWND, ctypes.c_int]
+user32.GetWindowTextW.argtypes = [HWND, ctypes.c_wchar_p, ctypes.c_int]
+user32.SendMessageW.argtypes = [HWND, ctypes.c_uint, ctypes.c_size_t, ctypes.c_wchar_p]
+
+F9, F10, LEFT_SHIFT = 0x78, 0x79, 0xA0
 
 
 def play(commands, script=None, timeout=20, options=(), exe=sys.argv[1]):
@@ -28,9 +35,27 @@ def check(result, code, position=None, error=""):
     assert result.returncode == code, result
     assert error in result.stderr, result
     if position:
-        point = ctypes.wintypes.POINT()
-        assert user32.GetCursorPos(ctypes.byref(point))
-        assert (point.x, point.y) == position, (point.x, point.y)
+        assert cursor() == position, cursor()
+
+
+def cursor():
+    point = ctypes.wintypes.POINT()
+    assert user32.GetCursorPos(ctypes.byref(point))
+    return point.x, point.y
+
+
+def tap(key):
+    KEY_UP = 2
+    for flags in (0, KEY_UP):
+        user32.keybd_event(key, user32.MapVirtualKeyW(key, 0), flags, 0)
+        time.sleep(0.05)
+
+
+def wait_for(done, problem):
+    deadline = time.monotonic() + 10
+    while not done():
+        assert time.monotonic() < deadline, problem
+        time.sleep(0.05)
 
 
 check(play("move 300 200\n"), 0, (300, 200))
@@ -92,8 +117,7 @@ for command in ("type(0 0)", "paste"):
     assert typed == text, (command, typed)
 
 # F10 stops a script that holds Shift, and Shift is released.
-F10, KEY_UP, LEFT_SHIFT = 0x79, 2, 0xA0
-stop = threading.Timer(3, lambda: [user32.keybd_event(F10, 0, flags, 0) for flags in (0, KEY_UP)])
+stop = threading.Timer(3, tap, [F10])
 stop.start()
 check(play("", "down shift\nrepeat\nwait 10\nend"), 0)
 assert not user32.GetAsyncKeyState(LEFT_SHIFT) & 0x8000, "Shift is still down"
@@ -111,17 +135,54 @@ try:
     raise AssertionError("a script with a hotkey should keep running")
 except subprocess.TimeoutExpired:
     pass
+
+
+def record_and_play_back(hwnd):
+    """Records real input through the hooks, checks the script in the window, then plays it."""
+    buffer = ctypes.create_unicode_buffer(1000)
+
+    def wait_for_title(title):
+        def matches():
+            user32.GetWindowTextW(hwnd, buffer, len(buffer))
+            return buffer.value == title
+
+        wait_for(matches, f"the title is not {title!r}")
+
+    user32.SetCursorPos(400, 300)
+    time.sleep(0.2)
+    tap(F9)
+    wait_for_title("Recording - rekey")
+    WHEEL = 0x800
+    user32.mouse_event(WHEEL, 0, 0, 120, 0)
+    time.sleep(0.2)
+    tap(ord("A"))
+    tap(ord("B"))
+    tap(F9)
+    # The star shows that the recording is in the window, unsaved.
+    wait_for_title("*Untitled - rekey")
+    TEXT, WM_GETTEXT = 20, 0x0D
+    user32.SendMessageW(user32.GetDlgItem(hwnd, TEXT), WM_GETTEXT, len(buffer), buffer)
+    script = buffer.value
+    # How long the waits are depends on how busy the computer is.
+    lines = [line for line in script.splitlines() if not line.startswith("wait ")]
+    assert lines == ["move 400 300", "scroll 1", "type ab"], script
+
+    user32.SetCursorPos(80, 80)
+    tap(F10)
+    wait_for(lambda: cursor() == (400, 300), "the recording did not play")
+    wait_for_title("*Untitled - rekey")
+
+
 # An open window has F10, the key that stops scripts, so nothing else may play until it closes.
 check(play("move 60 60\n"), 0, (60, 60))
 window = subprocess.Popen([sys.argv[1]])
 try:
-    deadline = time.monotonic() + 10
-    while not user32.FindWindowW("rekey", None):
-        assert time.monotonic() < deadline, "the window did not open"
-        time.sleep(0.1)
+    wait_for(lambda: user32.FindWindowW("rekey", None), "the window did not open")
+    hwnd = user32.FindWindowW("rekey", None)
     time.sleep(1)
     check(play("move 1 1\n"), 1, (60, 60), "without F10")
     check(play("move 65 65\n", options=["--stop-key", "f8"]), 0, (65, 65))
+    record_and_play_back(hwnd)
 finally:
     window.kill()
     window.wait()
