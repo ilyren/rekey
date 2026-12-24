@@ -20,6 +20,14 @@ pub enum Action<'a> {
     Type(&'a str),
 }
 
+/// What the player needs from the computer it runs on.
+pub trait System {
+    fn send(&mut self, action: Action) -> Result<(), String>;
+    fn cursor(&self) -> (i32, i32);
+    /// The key that types this character, and whether it needs Shift.
+    fn key_for(&self, c: char) -> Option<(Key, bool)>;
+}
+
 /// Things that happen while a script runs.
 pub enum Event {
     /// Run the hotkey with this index.
@@ -55,6 +63,8 @@ pub fn read_input(input: impl BufRead, events: Sender<Event>) {
 
 /// How long `press` holds a key. Games that poll input miss zero-length presses.
 const PRESS_MS: f64 = 20.0;
+/// Pause between typed characters, so games see a double letter as two presses.
+const TYPE_GAP_MS: f64 = 10.0;
 /// How often waits look for events and for the stop key.
 const POLL: Duration = Duration::from_millis(10);
 /// An unassigned key. Pressed before Alt or Win goes up, it keeps menus from opening.
@@ -77,8 +87,7 @@ pub struct Player<'a> {
     inputs: VecDeque<Block>,
     running_input: bool,
     stop: &'a AtomicBool,
-    send: &'a mut dyn FnMut(Action) -> Result<(), String>,
-    cursor: fn() -> (i32, i32),
+    system: &'a mut dyn System,
     /// When the next command is due. Waits add to this, so timing errors don't build up.
     due: Instant,
     held: Vec<Key>,
@@ -93,8 +102,7 @@ impl<'a> Player<'a> {
         script: &'a Script,
         events: &'a Receiver<Event>,
         stop: &'a AtomicBool,
-        send: &'a mut dyn FnMut(Action) -> Result<(), String>,
-        cursor: fn() -> (i32, i32),
+        system: &'a mut dyn System,
     ) -> Self {
         Player {
             script,
@@ -103,8 +111,7 @@ impl<'a> Player<'a> {
             inputs: VecDeque::new(),
             running_input: false,
             stop,
-            send,
-            cursor,
+            system,
             due: Instant::now(),
             held: Vec::new(),
             vars: Vars::new(),
@@ -119,7 +126,7 @@ impl<'a> Player<'a> {
         });
         // Never leave keys stuck down, even if the script was stopped halfway.
         let held = std::mem::take(&mut self.held);
-        let released = held.iter().rev().try_for_each(|&key| (self.send)(Action::Key(key, false)));
+        let released = held.iter().rev().try_for_each(|&key| self.system.send(Action::Key(key, false)));
         result.and(released)
     }
 
@@ -177,10 +184,10 @@ impl<'a> Player<'a> {
     fn release_modifiers(&mut self, keys: &[Key]) -> Result<(), String> {
         let modifiers: Vec<Key> = keys[..keys.len() - 1].iter().copied().filter(|&k| is_modifier(k)).collect();
         if !modifiers.is_empty() {
-            (self.send)(Action::Key(MASK_KEY, true))?;
-            (self.send)(Action::Key(MASK_KEY, false))?;
+            self.system.send(Action::Key(MASK_KEY, true))?;
+            self.system.send(Action::Key(MASK_KEY, false))?;
         }
-        modifiers.into_iter().try_for_each(|key| (self.send)(Action::Key(key, false)))
+        modifiers.into_iter().try_for_each(|key| self.system.send(Action::Key(key, false)))
     }
 
     fn interrupt(&mut self, block: &[(usize, Cmd)]) -> Result<(), String> {
@@ -211,21 +218,19 @@ impl<'a> Player<'a> {
                 Cmd::MoveBy(x, y, ms) => self.glide(x, y, ms.as_ref(), true)?,
                 Cmd::Down(key) => self.key(*key, true)?,
                 Cmd::Up(key) => self.key(*key, false)?,
-                Cmd::Press(keys) => {
-                    keys.iter().try_for_each(|&key| self.key(key, true))?;
-                    // No events here: a hotkey must not type while these keys are down.
-                    self.sleep(PRESS_MS, false)?;
-                    keys.iter().rev().try_for_each(|&key| self.key(key, false))?;
-                }
+                Cmd::Press(keys) => self.press(keys)?,
                 Cmd::Scroll(notches) => {
                     let delta = self.num(notches)? * 120.0;
-                    (self.send)(Action::Scroll(delta.round() as i32))?;
+                    self.system.send(Action::Scroll(delta.round() as i32))?;
                 }
                 Cmd::HScroll(notches) => {
                     let delta = self.num(notches)? * 120.0;
-                    (self.send)(Action::HScroll(delta.round() as i32))?;
+                    self.system.send(Action::HScroll(delta.round() as i32))?;
                 }
-                Cmd::Type(text) => (self.send)(Action::Type(&text.eval(&self.vars)?.to_string()))?,
+                Cmd::Type(text) => {
+                    let text = text.eval(&self.vars)?.to_string();
+                    self.type_text(&text)?;
+                }
                 Cmd::Wait(ms) => {
                     let ms = self.ms(ms)?;
                     self.wait(ms)?;
@@ -285,7 +290,7 @@ impl<'a> Player<'a> {
     fn glide(&mut self, x: &Expr, y: &Expr, ms: Option<&Expr>, relative: bool) -> Result<(), String> {
         let (x, y) = (self.num(x)?, self.num(y)?);
         let ms = ms.map_or(Ok(0.0), |ms| self.ms(ms))?;
-        let (x0, y0) = if relative || ms == 0.0 { (0, 0) } else { (self.cursor)() };
+        let (x0, y0) = if relative || ms == 0.0 { (0, 0) } else { self.system.cursor() };
         let steps = (ms / GLIDE_STEP_MS).ceil().max(1.0) as u64;
         let mut last = (0, 0);
         for step in 1..=steps {
@@ -298,7 +303,7 @@ impl<'a> Player<'a> {
             let part = step as f64 / steps as f64;
             let between = |from: i32, to: f64| (f64::from(from) + (to - f64::from(from)) * part).round() as i32;
             let at = (between(x0, x), between(y0, y));
-            (self.send)(if relative {
+            self.system.send(if relative {
                 Action::MoveBy(at.0 - last.0, at.1 - last.1)
             } else {
                 Action::Move(at.0, at.1)
@@ -323,8 +328,44 @@ impl<'a> Player<'a> {
         Ok(())
     }
 
+    fn press(&mut self, keys: &[Key]) -> Result<(), String> {
+        keys.iter().try_for_each(|&key| self.key(key, true))?;
+        // No events here: a hotkey must not type while these keys are down.
+        self.sleep(PRESS_MS, false)?;
+        keys.iter().rev().try_for_each(|&key| self.key(key, false))
+    }
+
+    /// Presses real keys, because most games ignore plain characters. Those are only for what has no key.
+    fn type_text(&mut self, text: &str) -> Result<(), String> {
+        const SHIFT: Key = 0xA0;
+        // Real keys would turn into shortcuts, and pressing Shift would release a held one.
+        let modifier_held = self.held.iter().any(|&key| is_modifier(key));
+        let mut no_key = String::new();
+        for c in text.chars() {
+            if self.stopped() {
+                return Ok(());
+            }
+            let Some((key, shift)) = self.system.key_for(c).filter(|_| !modifier_held) else {
+                no_key.push(c);
+                continue;
+            };
+            self.send_characters(&mut no_key)?;
+            let keys = [SHIFT, key];
+            self.press(if shift { &keys } else { &keys[1..] })?;
+            self.sleep(TYPE_GAP_MS, false)?;
+        }
+        self.send_characters(&mut no_key)
+    }
+
+    fn send_characters(&mut self, text: &mut String) -> Result<(), String> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.system.send(Action::Type(&std::mem::take(text)))
+    }
+
     fn key(&mut self, key: Key, down: bool) -> Result<(), String> {
-        (self.send)(Action::Key(key, down))?;
+        self.system.send(Action::Key(key, down))?;
         self.held.retain(|&k| k != key);
         if down {
             self.held.push(key);
@@ -365,6 +406,28 @@ mod tests {
     use crate::script::parse;
     use std::sync::mpsc::channel;
 
+    /// Calls a function for every action. Has keys for digits and "!" only.
+    struct Fake<F>(F);
+
+    impl<F: FnMut(Action)> System for Fake<F> {
+        fn send(&mut self, action: Action) -> Result<(), String> {
+            self.0(action);
+            Ok(())
+        }
+
+        fn cursor(&self) -> (i32, i32) {
+            (100, 0)
+        }
+
+        fn key_for(&self, c: char) -> Option<(Key, bool)> {
+            match c {
+                '0'..='9' => Some((c as Key, false)),
+                '!' => Some((0x31, true)),
+                _ => None,
+            }
+        }
+    }
+
     fn no_events() -> Receiver<Event> {
         channel().1
     }
@@ -384,11 +447,8 @@ mod tests {
         events.into_iter().for_each(|e| sender.send(e).unwrap());
         drop(sender);
         let mut sent = Vec::new();
-        let mut send = |action: Action| {
-            sent.push(format!("{action:?}"));
-            Ok(())
-        };
-        Player::new(&parse(text)?, &receiver, &AtomicBool::new(false), &mut send, || (100, 0)).play()?;
+        let mut system = Fake(|action: Action| sent.push(format!("{action:?}")));
+        Player::new(&parse(text)?, &receiver, &AtomicBool::new(false), &mut system).play()?;
         Ok(sent)
     }
 
@@ -402,7 +462,8 @@ mod tests {
 
     #[test]
     fn runs_a_handwritten_script() {
-        let text = "# demo\r\n\r\n  MOVE -10 20 # comment\r\npress ctrl+c\r\nscroll -0.5\r\nhscroll 1\r\ntype hi  #1 {{x} \r\n";
+        let text =
+            "# demo\r\n\r\n  MOVE -10 20 # comment\r\npress ctrl+c\r\nscroll -0.5\r\nhscroll 1\r\ntype hi  # {{x} \r\n";
         assert_eq!(
             play(text),
             [
@@ -413,9 +474,26 @@ mod tests {
                 "Key(162, false)",
                 "Scroll(-60)",
                 "HScroll(120)",
-                "Type(\"hi  #1 {x} \")",
+                "Type(\"hi  # {x} \")",
             ]
         );
+    }
+
+    #[test]
+    fn type_presses_real_keys_where_it_can() {
+        assert_eq!(
+            play("type 2a b!"),
+            [
+                "Key(50, true)",
+                "Key(50, false)",
+                "Type(\"a b\")",
+                "Key(160, true)",
+                "Key(49, true)",
+                "Key(49, false)",
+                "Key(160, false)",
+            ]
+        );
+        assert_eq!(play("down shift\ntype 2"), ["Key(160, true)", "Type(\"2\")", "Key(160, false)"]);
     }
 
     #[test]
@@ -428,8 +506,8 @@ mod tests {
 
     #[test]
     fn variables() {
-        let text = "x=5 # five\nname = \"a # b\"\nrepeat 2\nx = x * 2\nend\nmove (x + 1) -x\ntype {name}: {x}";
-        assert_eq!(play(text), ["Move(21, -20)", "Type(\"a # b: 20\")"]);
+        let text = "x=5 # five\nname = \"a # b\"\nrepeat 2\nx = x * 2\nend\nmove (x + 1) -x\ntype {name}: twenty";
+        assert_eq!(play(text), ["Move(21, -20)", "Type(\"a # b: twenty\")"]);
     }
 
     #[test]
@@ -441,17 +519,14 @@ mod tests {
 
     #[test]
     fn while_runs_until_its_condition_fails() {
-        assert_eq!(play("x = 0\nwhile x < 2\nx = x + 1\nend\ntype {x}"), ["Type(\"2\")"]);
+        assert_eq!(play("x = 0\nwhile x < 2\nx = x + 1\nend\nmove x x"), ["Move(2, 2)"]);
         assert_eq!(try_play("x = 1\nwhile x < y\nend"), Err("Line 2: unknown variable 'y'".into()));
     }
 
     #[test]
     fn hotkeys_run_during_waits_and_change_variables() {
-        let text = "on f6\nx = 5\ntype hotkey\nend\nx = 1\ntype {x}\nwait 1\ntype {x}";
-        assert_eq!(
-            play_with(text, vec![Event::Hotkey(0)]).unwrap(),
-            ["Type(\"1\")", "Type(\"hotkey\")", "Type(\"5\")"]
-        );
+        let text = "on f6\nx = 5\ntype hotkey\nend\nx = 1\nmove x x\nwait 1\nmove x x";
+        assert_eq!(play_with(text, vec![Event::Hotkey(0)]).unwrap(), ["Move(1, 1)", "Type(\"hotkey\")", "Move(5, 5)"]);
     }
 
     #[test]
@@ -472,8 +547,8 @@ mod tests {
 
     #[test]
     fn input_sets_variables_and_runs_commands_in_order() {
-        let text = "x = 0\nwhile x == 0\nend\ntype got {x}";
-        assert_eq!(play_input(text, "x = 3\n").unwrap(), ["Type(\"got 3\")"]);
+        let text = "x = 0\nwhile x == 0\nend\nmove x x";
+        assert_eq!(play_input(text, "x = 3\n").unwrap(), ["Move(3, 3)"]);
         let input = "repeat 2\r\ntype a\r\nwait 1\r\nend\r\ntype b\r\n";
         assert_eq!(play_input("", input).unwrap(), ["Type(\"a\")", "Type(\"a\")", "Type(\"b\")"]);
     }
@@ -508,12 +583,9 @@ mod tests {
     /// Runs a script whose every action takes `slow` ms, and returns the total time.
     fn time(text: &str, slow: u64) -> u128 {
         let start = Instant::now();
-        let mut send = |_: Action| {
-            sleep(Duration::from_millis(slow));
-            Ok(())
-        };
+        let mut system = Fake(|_: Action| sleep(Duration::from_millis(slow)));
         let script = parse(text).unwrap();
-        Player::new(&script, &no_events(), &AtomicBool::new(false), &mut send, || (0, 0)).play().unwrap();
+        Player::new(&script, &no_events(), &AtomicBool::new(false), &mut system).play().unwrap();
         start.elapsed().as_millis()
     }
 
@@ -532,13 +604,12 @@ mod tests {
     #[test]
     fn endless_loops_take_at_least_1ms_per_pass() {
         let (stop, start, mut passes) = (AtomicBool::new(false), Instant::now(), 0);
-        let mut send = |_: Action| {
+        let mut system = Fake(|_: Action| {
             passes += 1;
             stop.store(start.elapsed() > Duration::from_millis(100), Ordering::Relaxed);
-            Ok(())
-        };
+        });
         let script = parse("repeat\nmove 1 1\nend").unwrap();
-        Player::new(&script, &no_events(), &stop, &mut send, || (0, 0)).play().unwrap();
+        Player::new(&script, &no_events(), &stop, &mut system).play().unwrap();
         assert!((2..=102).contains(&passes), "{passes}");
     }
 

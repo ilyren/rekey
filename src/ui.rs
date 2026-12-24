@@ -327,7 +327,7 @@ fn toggle_play(hwnd: HWND) {
     PLAYING.set(Some(thread::spawn(move || {
         // Give the window underneath time to take focus after ours minimizes.
         thread::sleep(Duration::from_millis(200));
-        let result = Player::new(&script, &events, &STOP, &mut input::send, input::cursor).play();
+        let result = Player::new(&script, &events, &STOP, &mut input::Windows).play();
         unsafe { PostMessageW(window as HWND, WM_PLAY_DONE, 0, 0) };
         result
     })));
@@ -404,7 +404,6 @@ fn with_recorder(f: impl FnOnce(&mut Recorder, u64)) {
 /// The character a key press types in the focused window.
 fn typed_char(r: &Recorder, info: &KBDLLHOOKSTRUCT) -> Option<char> {
     thread_local! { static AFTER_DEAD_KEY: Cell<bool> = const { Cell::new(false) } }
-    const DONT_CHANGE_KEYBOARD_STATE: u32 = 4;
     let held = |vk: u16| r.is_held(vk) || r.is_held(vk | EXT);
     let (ctrl, alt) = (held(VK_LCONTROL) || held(VK_RCONTROL), held(VK_LMENU) || held(VK_RMENU));
     // AltGr arrives as left Ctrl plus right Alt.
@@ -412,24 +411,8 @@ fn typed_char(r: &Recorder, info: &KBDLLHOOKSTRUCT) -> Option<char> {
     if held(VK_LWIN) || held(VK_RWIN) || ((ctrl || alt) && !altgr) {
         return None;
     }
-    let mut state = [0u8; 256];
-    let mut buffer = [0u16; 8];
-    let len = unsafe {
-        for (vk, down) in [(VK_SHIFT, held(VK_LSHIFT) || held(VK_RSHIFT)), (VK_CONTROL, altgr), (VK_MENU, altgr)] {
-            state[vk as usize] = if down { 0x80 } else { 0 };
-        }
-        state[VK_CAPITAL as usize] = GetKeyState(VK_CAPITAL.into()) as u8 & 1;
-        let layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), null_mut()));
-        ToUnicodeEx(
-            info.vkCode,
-            info.scanCode,
-            state.as_ptr(),
-            buffer.as_mut_ptr(),
-            buffer.len() as i32,
-            DONT_CHANGE_KEYBOARD_STATE,
-            layout,
-        )
-    };
+    let shift = held(VK_LSHIFT) || held(VK_RSHIFT);
+    let (len, text) = input::translate(info.vkCode as u16, info.scanCode, shift, altgr);
     if len == 0 {
         return None;
     }
@@ -437,7 +420,7 @@ fn typed_char(r: &Recorder, info: &KBDLLHOOKSTRUCT) -> Option<char> {
     if AFTER_DEAD_KEY.replace(len < 0) || len != 1 {
         return None;
     }
-    char::from_u32(buffer[0].into()).filter(|c| !c.is_control())
+    char::from_u32(text[0].into()).filter(|c| !c.is_control())
 }
 
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

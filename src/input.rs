@@ -1,10 +1,63 @@
 //! Sends input to Windows.
 
-use crate::player::Action;
+use crate::player::{Action, System};
 use crate::script::{EXT, Key};
+use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub struct Windows;
+
+impl System for Windows {
+    fn send(&mut self, action: Action) -> Result<(), String> {
+        send(action)
+    }
+
+    fn cursor(&self) -> (i32, i32) {
+        let mut point = POINT::default();
+        unsafe { GetCursorPos(&mut point) };
+        (point.x, point.y)
+    }
+
+    fn key_for(&self, c: char) -> Option<(Key, bool)> {
+        let wanted = u16::try_from(u32::from(c)).ok()?;
+        let found = unsafe { VkKeyScanExW(wanted, layout()) };
+        let (vk, modifiers) = (found as u16 & 0xFF, found >> 8);
+        // Only plain and shifted keys. -1 means the layout has no such key.
+        if found == -1 || modifiers & !1 != 0 {
+            return None;
+        }
+        // Make sure it types that character: Caps Lock turns Shift around, and dead keys type nothing yet.
+        let shift = modifiers == 1;
+        let types = |&shift: &bool| {
+            let (len, text) = translate(vk, unsafe { MapVirtualKeyW(vk.into(), MAPVK_VK_TO_VSC) }, shift, false);
+            len == 1 && text[0] == wanted
+        };
+        [shift, !shift].into_iter().find(types).map(|shift| (vk, shift))
+    }
+}
+
+/// The keyboard layout of the focused window.
+fn layout() -> HKL {
+    unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), null_mut())) }
+}
+
+/// What a key types in the focused window: the number of UTF-16 units, negative for a dead key, and the text.
+pub fn translate(vk: u16, scan: u32, shift: bool, altgr: bool) -> (i32, [u16; 8]) {
+    const DONT_CHANGE_KEYBOARD_STATE: u32 = 4;
+    let mut state = [0u8; 256];
+    for (vk, down) in [(VK_SHIFT, shift), (VK_CONTROL, altgr), (VK_MENU, altgr)] {
+        state[vk as usize] = if down { 0x80 } else { 0 };
+    }
+    let mut text = [0u16; 8];
+    let len = unsafe {
+        state[VK_CAPITAL as usize] = GetKeyState(VK_CAPITAL.into()) as u8 & 1;
+        let (state, size) = (state.as_ptr(), text.len() as i32);
+        ToUnicodeEx(vk.into(), scan, state, text.as_mut_ptr(), size, DONT_CHANGE_KEYBOARD_STATE, layout())
+    };
+    (len, text)
+}
 
 pub fn send(action: Action) -> Result<(), String> {
     match action {
@@ -21,12 +74,6 @@ pub fn send(action: Action) -> Result<(), String> {
             if inputs.is_empty() { Ok(()) } else { send_inputs(&inputs) }
         }
     }
-}
-
-pub fn cursor() -> (i32, i32) {
-    let mut point = POINT::default();
-    unsafe { GetCursorPos(&mut point) };
-    (point.x, point.y)
 }
 
 fn key_input(key: Key, down: bool) -> INPUT {
