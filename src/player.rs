@@ -97,6 +97,8 @@ pub struct Player<'a> {
     events: &'a Receiver<Event>,
     /// Hotkeys that are running. Pressing one again does nothing until it is done.
     running: HashSet<usize>,
+    /// Modifiers that hotkeys let go of, to press again after the last hotkey if the user still holds them.
+    released: Vec<Key>,
     /// Commands from another program, waiting for the ones before them to finish.
     inputs: VecDeque<Block>,
     running_input: bool,
@@ -126,6 +128,7 @@ impl<'a> Player<'a> {
             script,
             events,
             running: HashSet::new(),
+            released: Vec::new(),
             inputs: VecDeque::new(),
             running_input: false,
             stop,
@@ -180,10 +183,10 @@ impl<'a> Player<'a> {
             Event::Hotkey(i) if self.running.insert(i) => {
                 let script = self.script;
                 let hotkey = &script.hotkeys[i];
-                self.release_modifiers(&hotkey.keys)?;
-                self.interrupt(&hotkey.body)?;
+                let result = self.release_modifiers(&hotkey.keys).and_then(|_| self.interrupt(&hotkey.body));
                 self.running.remove(&i);
-                Ok(())
+                let restored = if self.running.is_empty() { self.restore_modifiers() } else { Ok(()) };
+                result.and(restored)
             }
             Event::Hotkey(_) => Ok(()),
             Event::Input(block) => {
@@ -205,10 +208,42 @@ impl<'a> Player<'a> {
     fn release_modifiers(&mut self, keys: &[Key]) -> Result<(), String> {
         let modifiers: Vec<Key> = keys[..keys.len() - 1].iter().copied().filter(|&k| is_modifier(k)).collect();
         if !modifiers.is_empty() {
-            self.system.send(Action::Key(MASK_KEY, true))?;
-            self.system.send(Action::Key(MASK_KEY, false))?;
+            self.press_mask()?;
         }
-        modifiers.into_iter().try_for_each(|key| self.system.send(Action::Key(key, false)))
+        for key in modifiers {
+            self.system.send(Action::Key(key, false))?;
+            if !self.released.contains(&key) {
+                self.released.push(key);
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_modifiers(&mut self) -> Result<(), String> {
+        for key in std::mem::take(&mut self.released) {
+            if !self.user_holds(key) {
+                continue;
+            }
+            self.system.send(Action::Key(key, true))?;
+            self.press_mask()?;
+            // Let go in the meantime: the real release may have come before our press.
+            if !self.user_holds(key) {
+                self.system.send(Action::Key(key, false))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the user holds this key, or one that is remapped to it.
+    fn user_holds(&self, key: Key) -> bool {
+        let remaps = &self.script.remaps;
+        remaps.iter().any(|&(from, to)| to == key && self.system.is_held(from))
+            || self.system.is_held(key) && remaps.iter().all(|&(from, _)| from != key)
+    }
+
+    fn press_mask(&mut self) -> Result<(), String> {
+        self.system.send(Action::Key(MASK_KEY, true))?;
+        self.system.send(Action::Key(MASK_KEY, false))
     }
 
     fn interrupt(&mut self, block: &[(usize, Cmd)]) -> Result<(), String> {
@@ -506,7 +541,8 @@ mod tests {
         }
 
         fn is_held(&self, key: Key) -> bool {
-            key == 0x35
+            // 5, left Shift and Caps Lock.
+            matches!(key, 0x35 | 0xA0 | 0x14)
         }
     }
 
@@ -675,6 +711,24 @@ mod tests {
             play_with(text, vec![Event::Hotkey(0), Event::Hotkey(0)]).unwrap(),
             ["Key(232, true)", "Key(232, false)", "Key(162, false)", "Type(\"a\")", "Type(\"b\")"]
         );
+    }
+
+    #[test]
+    fn modifiers_that_are_still_held_come_back_after_the_last_hotkey() {
+        let text = "on shift+x\ntype a\nwait 1\ntype b\nend\non shift+y\ntype c\nend";
+        let mask = ["Key(232, true)", "Key(232, false)"];
+        let expected = [
+            &mask[..],
+            &["Key(160, false)", "Type(\"a\")"],
+            &mask,
+            &["Key(160, false)", "Type(\"c\")", "Type(\"b\")", "Key(160, true)"],
+            &mask,
+        ];
+        assert_eq!(play_with(text, vec![Event::Hotkey(0), Event::Hotkey(1)]).unwrap(), expected.concat());
+
+        // Caps Lock acts as Ctrl here.
+        let sent = play_with("remap capslock ctrl\non ctrl+x\nend", vec![Event::Hotkey(0)]).unwrap();
+        assert_eq!(sent[2..4], ["Key(162, false)", "Key(162, true)"]);
     }
 
     /// Runs a script with input that arrived before it started.
