@@ -84,6 +84,8 @@ const MASK_KEY: Key = 0xE8;
 
 /// Lateness up to this is made up for by shortening the next waits.
 const MAX_CATCH_UP: Duration = Duration::from_millis(50);
+/// Waits never get shorter than this to make up for lateness. Shorter ones are mostly taps and pauses in games.
+const SHORT_WAIT_MS: f64 = 100.0;
 /// Shortest pass of an endless loop, so an empty one can't eat a whole CPU core.
 const MIN_PASS: Duration = Duration::from_millis(1);
 
@@ -323,7 +325,7 @@ impl<'a> Player<'a> {
                 }
                 Cmd::Wait(ms) => {
                     let ms = self.ms(ms)?;
-                    self.wait(ms)?;
+                    self.sleep(ms, ms.min(SHORT_WAIT_MS), true)?;
                 }
                 Cmd::Repeat(None, body) => {
                     while !self.stopped() && exit.is_none() {
@@ -396,7 +398,7 @@ impl<'a> Player<'a> {
         let mut last = (0, 0);
         for step in 1..=steps {
             if ms > 0.0 {
-                self.wait(ms / steps as f64)?;
+                self.sleep(ms / steps as f64, 0.0, true)?;
             }
             if self.stopped() {
                 break;
@@ -432,7 +434,7 @@ impl<'a> Player<'a> {
     fn press(&mut self, keys: &[Key], hold: f64) -> Result<(), String> {
         keys.iter().try_for_each(|&key| self.key(key, true))?;
         // No events here: a hotkey must not type while these keys are down.
-        self.sleep(hold, false)?;
+        self.sleep(hold, hold, false)?;
         keys.iter().rev().try_for_each(|&key| self.key(key, false))
     }
 
@@ -460,7 +462,7 @@ impl<'a> Player<'a> {
             }
             let keys = [SHIFT, key];
             self.press(if shift { &keys } else { &keys[1..] }, hold)?;
-            self.sleep(gap, false)?;
+            self.sleep(gap, gap, false)?;
         }
         if no_key.is_empty() { Ok(()) } else { self.system.send(Action::Paste(&no_key)) }
     }
@@ -474,21 +476,18 @@ impl<'a> Player<'a> {
         Ok(())
     }
 
-    fn wait(&mut self, ms: f64) -> Result<(), String> {
-        self.sleep(ms, true)
-    }
-
-    fn sleep(&mut self, ms: f64, interruptible: bool) -> Result<(), String> {
+    /// Makes up for lateness, but lasts at least `min` ms.
+    fn sleep(&mut self, ms: f64, min: f64, interruptible: bool) -> Result<(), String> {
         let now = Instant::now();
         if now > self.due + MAX_CATCH_UP {
             self.due = now;
         }
         // Longer than 49 days is as good as forever, and can't overflow.
-        let ms = Duration::from_secs_f64(ms.min(u32::MAX.into()) / 1000.0);
-        self.due += ms;
+        let duration = |ms: f64| Duration::from_secs_f64(ms.min(u32::MAX.into()) / 1000.0);
+        self.due += duration(ms);
         let due = self.due;
-        // Games miss keys that are held too briefly, so only waits make up for lateness.
-        let end = if interruptible { due } else { now + ms };
+        // Games miss keys and pauses that are too brief.
+        let end = due.max(now + duration(min));
         while !self.stopped() {
             if interruptible {
                 self.handle_events()?;
@@ -842,28 +841,34 @@ mod tests {
     }
 
     #[test]
-    fn lag_does_not_shorten_holds_and_gaps() {
+    fn lag_does_not_shorten_holds_gaps_and_short_waits() {
         for lag in [0, 10, 25, 45] {
             let mut times = Vec::new();
             let mut system = Fake(|action: Action| match action {
                 Action::Key(..) => times.push(Instant::now()),
                 _ => sleep(Duration::from_millis(lag)),
             });
-            let script = parse("move 1 1\npress a\nmove 1 1\ntype 22").unwrap();
+            let script =
+                parse("move 1 1\npress a\nmove 1 1\ntype 22\nmove 1 1\ndown a\nwait 60\nup a\nwait 30\npress a")
+                    .unwrap();
             Player::new(&script, &no_events(), &AtomicBool::new(false), &mut system).play().unwrap();
             // press down and up, then down and up for both characters
-            for (from, to) in [(0, 1), (2, 3), (3, 4), (4, 5)] {
+            let expected = [(0, 1, 20.0), (2, 3, 20.0), (3, 4, 20.0), (4, 5, 20.0), (6, 7, 60.0), (7, 8, 30.0)];
+            for (from, to, wanted) in expected {
                 let ms = (times[to] - times[from]).as_secs_f64() * 1000.0;
-                assert!(ms >= 20.0, "lag {lag}, {from} to {to}: {ms}");
+                assert!(ms >= wanted, "lag {lag}, {from} to {to}: {ms}");
             }
         }
     }
 
     #[test]
-    fn a_late_command_shortens_the_next_wait() {
-        // 5 x 40 plus the last action. Without catching up it would be 5 x 60.
-        let ms = time("repeat 5\nwait 40\nmove 1 1\nend", 20);
-        assert!((220..280).contains(&ms), "{ms}");
+    fn a_late_command_shortens_long_waits_and_glides() {
+        // 4 x 140 plus the last action. Without catching up it would be 4 x 170.
+        let ms = time("repeat 4\nwait 140\nmove 1 1\nend", 30);
+        assert!((590..660).contains(&ms), "{ms}");
+        // 10 steps of 8 ms. Without catching up it would be 10 x 14.
+        let ms = time("move 40 20 80", 6);
+        assert!((80..125).contains(&ms), "{ms}");
     }
 
     #[test]
