@@ -17,6 +17,8 @@ const SCROLL_PAUSE_MS: u64 = 150;
 const MOVE_PAUSE_MS: u64 = 100;
 /// How far a glide may stray from the recorded path, in pixels.
 const PATH_TOLERANCE: f64 = 8.0;
+/// `type` takes this long per character.
+const CHARACTER_MS: u64 = 40;
 /// `press` takes this long to play.
 const PRESS_MS: u64 = 20;
 /// Most script lines with input that one repeat looks for.
@@ -266,7 +268,7 @@ impl Recorder {
 
     /// The text typed from event `i` on. `held` keys are down since before, and not part of it.
     fn typing(&self, i: usize, used: &mut [bool], held: &HashSet<Key>) -> Option<Step> {
-        // `type` does not hold keys at all, which many games miss.
+        // One key at a time, so every pause can be kept.
         if self.relative {
             return None;
         }
@@ -312,7 +314,8 @@ impl Recorder {
             }
         }
         taken.iter().for_each(|&j| used[j] = true);
-        Some(Step { start, end, text: type_line(&text) })
+        let length = text.chars().count() as u64;
+        Some(Step { start, end: end.max(start + length * CHARACTER_MS), text: type_line(&text) })
     }
 
     /// The keys of a tap or shortcut starting at `i`, for `press`.
@@ -572,7 +575,7 @@ mod tests {
             r.key(t, 0x41, true, Some(c));
             r.key(t + 50, 0x41, false, None);
         }
-        assert_eq!(r.finish(false), "type #\nwait 1000\npress a\nwait 980\ntype {{\n");
+        assert_eq!(r.finish(false), "type #\nwait 960\npress a\nwait 980\ntype {{\n");
     }
 
     #[test]

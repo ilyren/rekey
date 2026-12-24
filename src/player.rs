@@ -17,7 +17,7 @@ pub enum Action<'a> {
     /// Wheel delta, 120 per notch.
     Scroll(i32),
     HScroll(i32),
-    /// Text as real key presses, as far as the keyboard has them.
+    /// Text as real key presses without any waiting, as far as the keyboard has them.
     Type(&'a str),
     /// Text as plain characters.
     Paste(&'a str),
@@ -27,6 +27,8 @@ pub enum Action<'a> {
 pub trait System {
     fn send(&mut self, action: Action) -> Result<(), String>;
     fn cursor(&self) -> (i32, i32);
+    /// The key that types this character, and whether it needs Shift.
+    fn key_for(&self, c: char) -> Option<(Key, bool)>;
     /// Whether the user holds this key. Keys that scripts press don't count.
     fn is_held(&self, key: Key) -> bool;
 }
@@ -71,8 +73,10 @@ enum Exit {
     Return(Value),
 }
 
-/// How long `press` holds a key. Games that poll input miss zero-length presses.
-const PRESS_MS: f64 = 20.0;
+/// How long `press` and `type` hold a key. Games that poll input miss zero-length presses.
+const HOLD_MS: f64 = 20.0;
+/// Pause after each typed key, so games see a double letter as two presses.
+const GAP_MS: f64 = 20.0;
 /// How often waits look for events and for the stop key.
 const POLL: Duration = Duration::from_millis(10);
 /// An unassigned key. Pressed before Alt or Win goes up, it keeps menus from opening.
@@ -106,6 +110,9 @@ pub struct Player<'a> {
     /// When the next command is due. Waits add to this, so timing errors don't build up.
     due: Instant,
     held: Vec<Key>,
+    /// Milliseconds, see `HOLD_MS` and `GAP_MS`.
+    hold: f64,
+    gap: f64,
     vars: Vars,
     /// The parameters and loop variables of each running function or hotkey.
     frames: Vec<Vars>,
@@ -134,6 +141,8 @@ impl<'a> Player<'a> {
             system,
             due: Instant::now(),
             held: Vec::new(),
+            hold: HOLD_MS,
+            gap: GAP_MS,
             vars: Vars::new(),
             frames: Vec::new(),
             aborted: false,
@@ -284,10 +293,14 @@ impl<'a> Player<'a> {
                 Cmd::MoveBy(x, y, ms) => self.glide(x, y, ms.as_ref(), true)?,
                 Cmd::Down(key) => self.key(*key, true)?,
                 Cmd::Up(key) => self.key(*key, false)?,
-                Cmd::Press(keys) => self.press(keys)?,
-                Cmd::PressNamed(names) => {
+                Cmd::Press(keys, hold) => {
+                    let hold = hold.as_ref().map_or(Ok(self.hold), |ms| self.ms(ms))?;
+                    self.press(keys, hold)?;
+                }
+                Cmd::PressNamed(names, hold) => {
+                    let hold = hold.as_ref().map_or(Ok(self.hold), |ms| self.ms(ms))?;
                     let names = names.eval(self)?.to_string();
-                    self.press(&parse_combo(&names)?)?;
+                    self.press(&parse_combo(&names)?, hold)?;
                 }
                 Cmd::Scroll(notches) => {
                     let delta = self.num(notches)? * 120.0;
@@ -297,12 +310,13 @@ impl<'a> Player<'a> {
                     let delta = self.num(notches)? * 120.0;
                     self.system.send(Action::HScroll(delta.round() as i32))?;
                 }
-                Cmd::Type(text) => {
+                Cmd::Type(text, hold, gap) => {
                     let text = text.eval(self)?.to_string();
-                    // Real keys would turn into shortcuts, and pressing Shift would release a held one.
-                    let modifier_held = self.held.iter().any(|&key| is_modifier(key));
-                    self.system.send(if modifier_held { Action::Paste(&text) } else { Action::Type(&text) })?;
+                    let hold = hold.as_ref().map_or(Ok(self.hold), |ms| self.ms(ms))?;
+                    let gap = gap.as_ref().map_or(Ok(self.gap), |ms| self.ms(ms))?;
+                    self.type_text(&text, hold, gap)?;
                 }
+                Cmd::Timing(hold, gap) => (self.hold, self.gap) = (self.ms(hold)?, self.ms(gap)?),
                 Cmd::Paste(text) => {
                     let text = text.eval(self)?.to_string();
                     self.system.send(Action::Paste(&text))?;
@@ -415,11 +429,40 @@ impl<'a> Player<'a> {
         Ok(exit)
     }
 
-    fn press(&mut self, keys: &[Key]) -> Result<(), String> {
+    fn press(&mut self, keys: &[Key], hold: f64) -> Result<(), String> {
         keys.iter().try_for_each(|&key| self.key(key, true))?;
         // No events here: a hotkey must not type while these keys are down.
-        self.sleep(PRESS_MS, false)?;
+        self.sleep(hold, false)?;
         keys.iter().rev().try_for_each(|&key| self.key(key, false))
+    }
+
+    fn type_text(&mut self, text: &str, hold: f64, gap: f64) -> Result<(), String> {
+        const SHIFT: Key = 0xA0;
+        // Real keys would turn into shortcuts, and pressing Shift would release a held one.
+        if self.held.iter().any(|&key| is_modifier(key)) {
+            return self.system.send(Action::Paste(text));
+        }
+        if hold == 0.0 && gap == 0.0 {
+            return self.system.send(Action::Type(text));
+        }
+        // Characters without a key can't be held, so they go out together.
+        let mut no_key = String::new();
+        for c in text.chars() {
+            if self.stopped() {
+                return Ok(());
+            }
+            let Some((key, shift)) = self.system.key_for(c) else {
+                no_key.push(c);
+                continue;
+            };
+            if !no_key.is_empty() {
+                self.system.send(Action::Paste(&std::mem::take(&mut no_key)))?;
+            }
+            let keys = [SHIFT, key];
+            self.press(if shift { &keys } else { &keys[1..] }, hold)?;
+            self.sleep(gap, false)?;
+        }
+        if no_key.is_empty() { Ok(()) } else { self.system.send(Action::Paste(&no_key)) }
     }
 
     fn key(&mut self, key: Key, down: bool) -> Result<(), String> {
@@ -497,7 +540,7 @@ mod tests {
     use crate::script::parse;
     use std::sync::mpsc::channel;
 
-    /// Calls a function for every action.
+    /// Calls a function for every action. Has keys for digits and "!" only.
     struct Fake<F>(F);
 
     impl<F: FnMut(Action)> System for Fake<F> {
@@ -508,6 +551,14 @@ mod tests {
 
         fn cursor(&self) -> (i32, i32) {
             (100, 0)
+        }
+
+        fn key_for(&self, c: char) -> Option<(Key, bool)> {
+            match c {
+                '0'..='9' => Some((c as Key, false)),
+                '!' => Some((0x31, true)),
+                _ => None,
+            }
         }
 
         fn is_held(&self, key: Key) -> bool {
@@ -562,16 +613,39 @@ mod tests {
                 "Key(162, false)",
                 "Scroll(-60)",
                 "HScroll(120)",
-                "Type(\"hi  # {x} \")",
+                "Paste(\"hi  # {x} \")",
             ]
         );
     }
 
     #[test]
     fn type_uses_real_keys_unless_they_would_become_shortcuts() {
-        assert_eq!(play("type 2a"), ["Type(\"2a\")"]);
+        let one = ["Key(160, true)", "Key(49, true)", "Key(49, false)", "Key(160, false)"];
+        assert_eq!(play("type 2é!"), [&["Key(50, true)", "Key(50, false)", "Paste(\"é\")"], &one[..]].concat());
+        assert_eq!(play("type(0 0) 2a"), ["Type(\"2a\")"]);
         assert_eq!(play("paste 2a #{1 + 1}!"), ["Paste(\"2a #2!\")"]);
         assert_eq!(play("down shift\ntype 2"), ["Key(160, true)", "Paste(\"2\")", "Key(160, false)"]);
+    }
+
+    #[test]
+    fn hold_and_gap_can_be_changed() {
+        // Three digits take three holds and three gaps.
+        for (text, ms) in [
+            ("type 222", 120),
+            ("type(5 10) 222", 45),
+            ("type(5, 10) 222", 45),
+            ("type(30) 222", 150),
+            ("timing 10 0\ntype 222\npress a", 40),
+            ("timing 10 0\ntype(20 (10 + 10)) 222", 120),
+            ("x = 70\npress(x) ctrl+c", 70),
+            ("press(60) {2}", 60),
+        ] {
+            let time = time(text, 0);
+            assert!((ms..ms + 30).contains(&time), "{text}: {time}");
+        }
+        assert_eq!(try_play("type(-1) 2"), Err("Line 1: can't wait -1 ms".into()));
+        // With a space before it, it is just text.
+        assert_eq!(play("timing 0 0\ntype (1 2) a"), ["Type(\"(1 2) a\")"]);
     }
 
     #[test]
@@ -592,13 +666,13 @@ mod tests {
     #[test]
     fn variables() {
         let text = "x=5 # five\nname = \"a # b\"\nrepeat 2\nx = x * 2\nend\nmove (x + 1) -x\ntype {name}: twenty";
-        assert_eq!(play(text), ["Move(21, -20)", "Type(\"a # b: twenty\")"]);
+        assert_eq!(play(text), ["Move(21, -20)", "Paste(\"a # b: twenty\")"]);
     }
 
     #[test]
     fn if_picks_the_first_true_branch() {
         let text = "for i in 1..4\nif i == 1\ntype one\nelse if i in 2..3\ntype some\nelse\ntype many\nend\nend";
-        assert_eq!(play(text), ["Type(\"one\")", "Type(\"some\")", "Type(\"some\")", "Type(\"many\")"]);
+        assert_eq!(play(text), ["Paste(\"one\")", "Paste(\"some\")", "Paste(\"some\")", "Paste(\"many\")"]);
         assert!(play("if 0\ntype a\nend").is_empty());
     }
 
@@ -613,7 +687,7 @@ mod tests {
         let text = "for i in 1..2\nrepeat\nif i > 0\nbreak\nend\ntype never\nend\nmove i 0\nend";
         assert_eq!(play(text), ["Move(1, 0)", "Move(2, 0)"]);
         for start in ["repeat 3", "while true", "for i in 1..3"] {
-            assert_eq!(play(&format!("{start}\ntype a\nbreak\nend\ntype b")), ["Type(\"a\")", "Type(\"b\")"]);
+            assert_eq!(play(&format!("{start}\ntype a\nbreak\nend\ntype b")), ["Paste(\"a\")", "Paste(\"b\")"]);
         }
     }
 
@@ -676,7 +750,7 @@ mod tests {
     #[test]
     fn hotkeys_run_during_waits_and_change_variables() {
         let text = "on f6\nx = 5\ntype hotkey\nend\nx = 1\nmove x x\nwait 1\nmove x x";
-        assert_eq!(play_with(text, vec![Event::Hotkey(0)]).unwrap(), ["Move(1, 1)", "Type(\"hotkey\")", "Move(5, 5)"]);
+        assert_eq!(play_with(text, vec![Event::Hotkey(0)]).unwrap(), ["Move(1, 1)", "Paste(\"hotkey\")", "Move(5, 5)"]);
     }
 
     #[test]
@@ -684,7 +758,7 @@ mod tests {
         let text = "on ctrl+x\ntype a\nwait 1\ntype b\nend";
         assert_eq!(
             play_with(text, vec![Event::Hotkey(0), Event::Hotkey(0)]).unwrap(),
-            ["Key(232, true)", "Key(232, false)", "Key(162, false)", "Type(\"a\")", "Type(\"b\")"]
+            ["Key(232, true)", "Key(232, false)", "Key(162, false)", "Paste(\"a\")", "Paste(\"b\")"]
         );
     }
 
@@ -694,9 +768,9 @@ mod tests {
         let mask = ["Key(232, true)", "Key(232, false)"];
         let expected = [
             &mask[..],
-            &["Key(160, false)", "Type(\"a\")"],
+            &["Key(160, false)", "Paste(\"a\")"],
             &mask,
-            &["Key(160, false)", "Type(\"c\")", "Type(\"b\")", "Key(160, true)"],
+            &["Key(160, false)", "Paste(\"c\")", "Paste(\"b\")", "Key(160, true)"],
             &mask,
         ];
         assert_eq!(play_with(text, vec![Event::Hotkey(0), Event::Hotkey(1)]).unwrap(), expected.concat());
@@ -718,7 +792,7 @@ mod tests {
         let text = "x = 0\nwhile x == 0\nend\nmove x x";
         assert_eq!(play_input(text, "x = 3\n").unwrap(), ["Move(3, 3)"]);
         let input = "repeat 2\r\ntype a\r\nwait 1\r\nend\r\ntype b\r\n";
-        assert_eq!(play_input("", input).unwrap(), ["Type(\"a\")", "Type(\"a\")", "Type(\"b\")"]);
+        assert_eq!(play_input("", input).unwrap(), ["Paste(\"a\")", "Paste(\"a\")", "Paste(\"b\")"]);
     }
 
     #[test]
@@ -788,6 +862,6 @@ mod tests {
 
     #[test]
     fn repeats() {
-        assert_eq!(play("repeat 2\nmove 1 2\nend\ntype x"), ["Move(1, 2)", "Move(1, 2)", "Type(\"x\")"]);
+        assert_eq!(play("repeat 2\nmove 1 2\nend\ntype x"), ["Move(1, 2)", "Move(1, 2)", "Paste(\"x\")"]);
     }
 }

@@ -79,7 +79,7 @@ assert codes[:10] == [65, 16, 66, 32, 50, 50, 53, 53, 16, 49], codes
 
 # Long text arrives complete and in order, although it is all sent at once.
 text = "aB 2255!\u2603#" * 100
-for command in ("type", "paste"):
+for command in ("type(0 0)", "paste"):
     typed, _ = run_in_text_box(f"{command} {text}")
     assert typed == text, (command, typed)
 

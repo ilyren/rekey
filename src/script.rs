@@ -18,14 +18,18 @@ pub enum Cmd {
     MoveBy(Expr, Expr, Option<Expr>),
     Down(Key),
     Up(Key),
-    Press(Vec<Key>),
+    /// Keys, and how long to hold them if not as long as usual.
+    Press(Vec<Key>, Option<Expr>),
     /// Key names that contain values.
-    PressNamed(Expr),
+    PressNamed(Expr, Option<Expr>),
     /// Wheel notches. Positive is up.
     Scroll(Expr),
     /// Wheel notches sideways. Positive is right.
     HScroll(Expr),
-    Type(Expr),
+    /// Text, and the hold and gap per key if not the usual ones.
+    Type(Expr, Option<Expr>, Option<Expr>),
+    /// Changes the usual hold and gap.
+    Timing(Expr, Expr),
     /// The same as plain characters, all at once.
     Paste(Expr),
     /// Milliseconds.
@@ -48,7 +52,7 @@ pub enum Cmd {
 /// Command names, which can't be variables.
 const COMMANDS: &[&str] = &[
     "move", "moveby", "down", "up", "press", "type", "scroll", "hscroll", "wait", "repeat", "while", "for", "if",
-    "else", "end", "on", "remap", "break", "function", "return", "paste",
+    "else", "end", "on", "remap", "break", "function", "return", "paste", "timing",
 ];
 
 #[rustfmt::skip]
@@ -189,7 +193,10 @@ impl Parser {
             };
         }
 
-        let (name, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let (name, timing, rest) = split_timing(line)?;
+        let mut timing =
+            split_args(timing).into_iter().map(|ms| self.expr(ms)).collect::<Result<Vec<_>, _>>()?.into_iter();
+        let (hold, gap) = (timing.next(), timing.next());
         let code = uncomment(rest).trim();
         let name = name.to_lowercase();
         match (name.as_str(), split_args(code).as_slice()) {
@@ -201,8 +208,13 @@ impl Parser {
             ("move" | "moveby", _) => Err(format!("{name} needs x and y. Put math in parentheses: {name} (x + 10) y")),
             ("down", [key]) => self.push(Cmd::Down(parse_key(key)?)),
             ("up", [key]) => self.push(Cmd::Up(parse_key(key)?)),
-            ("press", _) if code.contains('{') => self.push(Cmd::PressNamed(self.watch(Expr::parse_template(code)?))),
-            ("press", [combo]) => self.push(Cmd::Press(parse_combo(combo)?)),
+            ("type" | "press", _) if timing.next().is_some() || name == "press" && gap.is_some() => {
+                Err("write type(hold gap) or press(hold), in milliseconds: type(10 5) hello".into())
+            }
+            ("press", _) if code.contains('{') => {
+                self.push(Cmd::PressNamed(self.watch(Expr::parse_template(code)?), hold))
+            }
+            ("press", [combo]) => self.push(Cmd::Press(parse_combo(combo)?, hold)),
             ("on" | "remap" | "function", _) if !self.outer.is_empty() => {
                 Err(format!("'{name}' can't be inside another block. Is an 'end' missing?"))
             }
@@ -243,7 +255,9 @@ impl Parser {
                 }
                 self.push(Cmd::Return(self.expr(if code.is_empty() { "0" } else { code })?))
             }
-            ("type", _) => self.push(Cmd::Type(self.watch(Expr::parse_template(rest)?))),
+            ("type", _) => self.push(Cmd::Type(self.watch(Expr::parse_template(rest)?), hold, gap)),
+            ("timing", [hold, gap]) => self.push(Cmd::Timing(self.expr(hold)?, self.expr(gap)?)),
+            ("timing", _) => Err("timing needs a hold and a gap in milliseconds: timing 20 20".into()),
             ("paste", _) => self.push(Cmd::Paste(self.watch(Expr::parse_template(rest)?))),
             ("scroll", _) => self.push(Cmd::Scroll(self.expr(code)?)),
             ("hscroll", _) => self.push(Cmd::HScroll(self.expr(code)?)),
@@ -395,7 +409,25 @@ fn uncomment(s: &str) -> &str {
     &s[..end.unwrap_or(s.len())]
 }
 
-/// Splits at spaces, except inside quotes and parentheses.
+/// Splits `type(10 5) hello` into the command, what is in the parentheses, and the rest.
+fn split_timing(line: &str) -> Result<(&str, &str, &str), String> {
+    if let Some((name, inner)) = line.split_once('(')
+        && ["type", "press"].contains(&name.to_lowercase().as_str())
+    {
+        let mut depth = 1;
+        let end = inner.find(|c| {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            depth == 0
+        });
+        let end = end.ok_or("missing ')'")?;
+        let rest = &inner[end + 1..];
+        return Ok((name, &inner[..end], rest.strip_prefix(char::is_whitespace).unwrap_or(rest)));
+    }
+    let (name, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    Ok((name, "", rest))
+}
+
+/// Splits at spaces and commas, except inside quotes and parentheses.
 fn split_args(s: &str) -> Vec<&str> {
     let (mut quoted, mut depth) = (false, 0);
     let split = s.split(|c: char| {
@@ -405,7 +437,7 @@ fn split_args(s: &str) -> Vec<&str> {
             ')' if !quoted => depth -= 1,
             _ => {}
         }
-        c.is_whitespace() && !quoted && depth == 0
+        (c.is_whitespace() || c == ',') && !quoted && depth == 0
     });
     split.filter(|arg| !arg.is_empty()).collect()
 }
@@ -464,6 +496,10 @@ mod tests {
             ("if 0\nx = 1 + f(f())\nend\nfunction f(a)\nend", "Line 2: 'f' takes 1 value(s), but got 0"),
             ("remap a b\non a\nend", "Line 2: this hotkey never runs, because 'a' is remapped"),
             ("on ctrl+a\nend\nremap ctrl b", "Line 1: this hotkey never runs, because 'ctrl' is remapped"),
+            ("timing 5", "Line 1: timing needs a hold and a gap in milliseconds: timing 20 20"),
+            ("press(1 2) a", "Line 1: write type(hold gap) or press(hold), in milliseconds: type(10 5) hello"),
+            ("type(1 2 3) a", "Line 1: write type(hold gap) or press(hold), in milliseconds: type(10 5) hello"),
+            ("type(1 a", "Line 1: missing ')'"),
             ("return 1", "Line 1: 'return' only works inside a function"),
             ("function f(1)\nend", "Line 1: 'function' looks like this: function add(a, b)"),
             ("function wait(a)\nend", "Line 1: 'function' looks like this: function add(a, b)"),

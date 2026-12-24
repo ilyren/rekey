@@ -24,6 +24,10 @@ impl System for Windows {
         (point.x, point.y)
     }
 
+    fn key_for(&self, c: char) -> Option<(Key, bool)> {
+        key_for(c, layout())
+    }
+
     fn is_held(&self, key: Key) -> bool {
         HELD[usize::from(key)].load(Ordering::Relaxed)
     }
