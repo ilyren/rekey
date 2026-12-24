@@ -9,6 +9,8 @@ const TAP_MS: u64 = 300;
 const COMBO_MS: u64 = 1000;
 /// A longer pause than this starts a new `type` line.
 const TYPING_PAUSE_MS: u64 = 500;
+/// The same for relative recordings: in games the rhythm of key presses matters.
+const GAME_TYPING_PAUSE_MS: u64 = 150;
 /// Wheel turns closer together than this become one.
 const SCROLL_PAUSE_MS: u64 = 150;
 /// Moves further apart than this are jumps, not part of one path.
@@ -17,6 +19,10 @@ const MOVE_PAUSE_MS: u64 = 100;
 const PATH_TOLERANCE: f64 = 8.0;
 /// `press` takes this long to play.
 const PRESS_MS: u64 = 20;
+/// `type` takes this long per character.
+const CHARACTER_MS: u64 = 30;
+/// Most script lines with input that one repeat looks for.
+const MAX_REPEAT_LINES: usize = 50;
 
 #[derive(Clone, Copy)]
 enum Event {
@@ -129,7 +135,7 @@ impl Recorder {
     pub fn finish(mut self, exact: bool) -> String {
         self.flush_move();
         let steps = if exact { self.exact_steps() } else { self.tidy_steps() };
-        let mut out = String::new();
+        let mut lines = Vec::new();
         let mut now = steps.first().map_or(0, |s| s.start);
         for step in steps {
             let mut wait = step.start.saturating_sub(now);
@@ -137,13 +143,14 @@ impl Recorder {
                 // The rest carries over to the next wait.
                 wait -= wait % 10;
             }
-            if wait > 0 {
-                out += &format!("wait {wait}\n");
-            }
             now += wait + (step.end - step.start);
-            out += &step.text;
-            out.push('\n');
+            lines.push((wait, step.text));
         }
+        if !exact {
+            lines = fold_repeats(lines);
+        }
+        let mut out = String::new();
+        lines.iter().for_each(|(wait, text)| add_lines(&mut out, "", *wait, text));
         out
     }
 
@@ -162,7 +169,7 @@ impl Recorder {
         for i in 0..events.len() {
             if !used[i]
                 && matches!(events[i].1, Down(..))
-                && let Some(step) = self.typing(i, &mut used)
+                && let Some(step) = self.typing(i, &mut used, &held)
             {
                 steps.push(step);
             }
@@ -210,17 +217,8 @@ impl Recorder {
                     }
                     step.text = self.line(Scroll(total, sideways), &mut from);
                 }
-                Down(key, _) if held.contains(&key) => {
-                    let same = |j: &usize| matches!(events[*j].1, Down(k, _) if k == key);
-                    let last = (i..events.len()).take_while(same).last().unwrap_or(i);
-                    let count = last - i + 1;
-                    if count > 2 {
-                        used[i..=last].fill(true);
-                        let every = (events[last].0 - t) / (count as u64 - 1);
-                        step.end = t + every * count as u64;
-                        step.text = format!("repeat {count}\n  {}\n  wait {every}\nend", step.text);
-                    }
-                }
+                // Auto-repeat of a held key.
+                Down(key, _) if held.contains(&key) => {}
                 Down(key, _) => {
                     if let Some(keys) = self.press(i, &mut used) {
                         step.end = t + PRESS_MS;
@@ -265,8 +263,9 @@ impl Recorder {
         None
     }
 
-    /// Two or more characters typed from event `i` on.
-    fn typing(&self, i: usize, used: &mut [bool]) -> Option<Step> {
+    /// The text typed from event `i` on. `held` keys are down since before, and not part of it.
+    fn typing(&self, i: usize, used: &mut [bool], held: &HashSet<Key>) -> Option<Step> {
+        let pause = if self.relative { GAME_TYPING_PAUSE_MS } else { TYPING_PAUSE_MS };
         let mut text = String::new();
         let mut taken = Vec::new();
         // Shift and AltGr are part of the characters: key, down, up.
@@ -277,11 +276,11 @@ impl Recorder {
                 continue;
             }
             let (t, event) = self.events[j];
-            if t - last > TYPING_PAUSE_MS {
+            if t - last > pause {
                 break;
             }
             match event {
-                Down(_, Some(c)) => {
+                Down(key, Some(c)) if !held.contains(&key) => {
                     let Some(up) = self.tap(j) else { break };
                     text.push(c);
                     taken.extend([j, up]);
@@ -297,7 +296,8 @@ impl Recorder {
             }
             last = t;
         }
-        if text.chars().count() < 2 {
+        // Spaces alone would be an empty looking line. `press space` is clearer.
+        if text.trim().is_empty() {
             return None;
         }
         for (_, down, up) in modifiers {
@@ -308,7 +308,8 @@ impl Recorder {
             }
         }
         taken.iter().for_each(|&j| used[j] = true);
-        Some(Step { start, end, text: format!("type {}", text.replace('{', "{{")) })
+        let length = text.chars().count() as u64;
+        Some(Step { start, end: end.max(start + length * CHARACTER_MS), text: type_line(&text) })
     }
 
     /// The keys of a tap or shortcut starting at `i`, for `press`.
@@ -372,6 +373,96 @@ impl Recorder {
     }
 }
 
+fn type_line(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let line = |part: &[char]| format!("type {}", part.iter().collect::<String>().replace('{', "{{"));
+    // Fold 25252525 into a repeat of 25, but leave short words and "aaaaaaaa" alone.
+    let unit = (1..=chars.len() / 4).find(|&n| chars.len().is_multiple_of(n) && chars[n..] == chars[..chars.len() - n]);
+    match unit {
+        Some(n) if n > 1 => format!("repeat {}\n  {}\nend", chars.len() / n, line(&chars[..n])),
+        _ => line(&chars),
+    }
+}
+
+fn add_lines(out: &mut String, indent: &str, wait: u64, text: &str) {
+    if wait > 0 {
+        *out += &format!("{indent}wait {wait}\n");
+    }
+    text.lines().for_each(|line| *out += &format!("{indent}{line}\n"));
+}
+
+/// Folds input that repeats at a similar pace into `repeat` blocks. Items are a wait and the lines after it.
+fn fold_repeats(items: Vec<(u64, String)>) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    // A repeat also waits after its last pass, which comes out of the next wait.
+    let mut waited = 0;
+    while let Some((wait, text)) = items.get(i) {
+        let rest = &items[i..];
+        let periods = 1..=MAX_REPEAT_LINES.min(rest.len() / 2);
+        let best = periods.rev().filter_map(|n| find_repeat(rest, n)).max_by_key(|r| r.lines_saved);
+        let wait = wait.saturating_sub(waited);
+        match best {
+            Some(repeat) => {
+                out.push((wait, repeat.text));
+                waited = repeat.last_wait;
+                i += repeat.items;
+            }
+            None => {
+                out.push((wait, text.clone()));
+                waited = 0;
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+struct Repeat {
+    text: String,
+    items: usize,
+    last_wait: u64,
+    lines_saved: usize,
+}
+
+/// Looks for the first `period` items happening again right after, at least enough to save three lines.
+fn find_repeat(items: &[(u64, String)], period: usize) -> Option<Repeat> {
+    // Per item: its waits added up and counted. The very first wait is outside of the repeat.
+    let mut waits: Vec<(u64, u64)> = items[..period].iter().map(|item| (item.0, 1)).collect();
+    waits[0] = (0, 0);
+    let mut count = 1;
+    for pass in items.chunks_exact(period).skip(1) {
+        let same = pass.iter().zip(items).zip(&waits).all(|((a, b), &(sum, n))| {
+            let average = sum.checked_div(n).unwrap_or(a.0);
+            a.1 == b.1 && a.0.abs_diff(average) <= 50 + average / 4
+        });
+        if !same {
+            break;
+        }
+        waits.iter_mut().zip(pass).for_each(|(w, item)| *w = (w.0 + item.0, w.1 + 1));
+        count += 1;
+    }
+    if count < 2 {
+        return None;
+    }
+    let average = |k: usize| {
+        let (sum, n) = waits[k];
+        (sum as f64 / n as f64 / 10.0).round() as u64 * 10
+    };
+    let mut body = String::new();
+    for (k, item) in items[..period].iter().enumerate() {
+        add_lines(&mut body, "  ", if k == 0 { 0 } else { average(k) }, &item.1);
+    }
+    let last_wait = average(0);
+    add_lines(&mut body, "  ", last_wait, "");
+    let mut before = String::new();
+    items[..period * count].iter().for_each(|(wait, text)| add_lines(&mut before, "", *wait, text));
+    let lines_before = before.lines().count() - usize::from(items[0].0 > 0);
+    let text = format!("repeat {count}\n{body}end");
+    let lines_saved = lines_before.checked_sub(text.lines().count()).filter(|&saved| saved >= 3)?;
+    Some(Repeat { text, items: period * count, last_wait, lines_saved })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,8 +501,51 @@ mod tests {
             // The last letter overlaps with Enter, as in real fast typing.
             keys(&mut r, i * 1000, "+h +e -h -e +l -l +l -l +o +enter -o -enter");
         }
-        let hello = "type hello\nwait 40\npress enter\n";
-        assert_eq!(r.finish(false), [hello; 5].join("wait 620\n"));
+        assert_eq!(r.finish(false), "repeat 5\n  type hello\n  wait 40\n  press enter\n  wait 620\nend\n");
+    }
+
+    /// Presses 2 and 5 in turn, ten times, with an uneven pace.
+    fn switch_slots(relative: bool, pace: u64) -> String {
+        let mut r = Recorder::new(10, relative);
+        let mut t = 0;
+        for i in 0..20 {
+            let c = if i % 2 == 0 { '2' } else { '5' };
+            r.key(t, c as Key, true, Some(c));
+            r.key(t + 60, c as Key, false, None);
+            t += pace + [0, 20, 40][i % 3];
+        }
+        r.finish(false)
+    }
+
+    #[test]
+    fn switching_slots_ten_times_is_one_short_repeat() {
+        assert_eq!(switch_slots(false, 200), "repeat 10\n  type 25\nend\n");
+        // A game needs time to switch, so there the pace stays.
+        let text = switch_slots(true, 300);
+        let lines: Vec<&str> = text.lines().map(|l| l.trim_start().split(' ').next().unwrap()).collect();
+        assert_eq!(lines, ["repeat", "type", "wait", "type", "wait", "end"], "{text}");
+        assert!(text.starts_with("repeat 10\n  type 2\n  wait 2"), "{text}");
+    }
+
+    #[test]
+    fn single_characters_are_typed_but_a_space_is_pressed() {
+        let mut r = Recorder::new(10, false);
+        for (t, c) in [(0, '#'), (1000, ' '), (2000, '{')] {
+            r.key(t, 0x41, true, Some(c));
+            r.key(t + 50, 0x41, false, None);
+        }
+        assert_eq!(r.finish(false), "type #\nwait 970\npress a\nwait 980\ntype {{\n");
+    }
+
+    #[test]
+    fn repeats_need_the_same_input_at_a_similar_pace() {
+        let items = |waits: &[u64]| waits.iter().map(|&w| (w, "press enter".to_string())).collect::<Vec<_>>();
+        let folded = fold_repeats(items(&[70, 100, 120, 80, 100, 3000]));
+        assert_eq!(folded.len(), 2);
+        assert_eq!(folded[0], (70, "repeat 5\n  press enter\n  wait 100\nend".to_string()));
+        // The repeat already waited 100 of these.
+        assert_eq!(folded[1].0, 2900);
+        assert_eq!(fold_repeats(items(&[0, 100, 1000, 100, 1000])).len(), 5);
     }
 
     #[test]
