@@ -58,7 +58,7 @@ const NAMES: &[(Key, &str)] = &[
     (0x14, "capslock"), (0x190, "numlock"), (0x91, "scrolllock"), (0x12C, "printscreen"), (0x13, "pause"),
     (0x6A, "numpadmultiply"), (0x6B, "numpadadd"), (0x6D, "numpadsubtract"), (0x6E, "numpaddecimal"),
     (0x16F, "numpaddivide"), (0x10D, "numpadenter"),
-    // Named after the US layout.
+    // Named after the US layout. Other layouts have these codes on other keys.
     (0xBA, "semicolon"), (0xBB, "equals"), (0xBC, "comma"), (0xBD, "minus"), (0xBE, "period"), (0xBF, "slash"),
     (0xC0, "backtick"), (0xDB, "lbracket"), (0xDC, "backslash"), (0xDD, "rbracket"), (0xDE, "quote"), (0xE2, "intl"),
     (0x1AD, "volumemute"), (0x1AE, "volumedown"), (0x1AF, "volumeup"),

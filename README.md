@@ -63,7 +63,7 @@ One per line. `#` starts a comment, except after `type`.
 - Numbers `5`, `0.5`, text `"hello"`, `true` and `false` (the same as 1 and 0).
 - Math `+ - * / %`, comparisons `== != < <= > >=`, and `and`, `or`, `not`. `+` also joins text.
 - A range such as `50..100` picks a random number from it each time: `wait 50..100`, `move 500..510 300..310`.
-- `x in 1..10` checks whether a number is in a range.
+- `x in 1..10` checks whether a number is in a range, both ends included. `1 < x < 10` is an error.
 - `held(shift)` checks whether you are holding a key or mouse button. Keys that the script itself presses do not count.
 - `move` and `moveby` take several values, so math with spaces needs parentheses there: `move (x + 10) y`.
 
@@ -97,7 +97,7 @@ end
 ### Hotkeys and remaps
 
 - A script with hotkeys or remaps keeps running until you press F10.
-- The hotkey's last key is hidden from other programs. Extra modifiers don't match: `on x` ignores Ctrl+X.
+- The hotkey's last key is hidden from other programs. Extra modifiers don't match: `on x` ignores Ctrl+X. The modifiers are released while the hotkey runs, and pressed again afterwards if you still hold them.
 - Hotkeys interrupt waits and loops, then the script continues where it was. Lines before the first wait or loop always run first, so set your variables there.
 - Pressing a hotkey again while it is still running does nothing.
 - `ctrl`, `shift`, `alt` and `win` mean the left key. The right ones are `rctrl`, `rshift`, `ralt` and `rwin`.
@@ -109,7 +109,7 @@ end
 - `enter` `esc` `space` `tab` `backspace` `delete` `insert` `home` `end` `pageup` `pagedown` `left` `up` `right` `down`
 - `capslock` `numlock` `scrolllock` `printscreen` `pause`
 - `numpad0` to `numpad9` `numpadadd` `numpadsubtract` `numpadmultiply` `numpaddivide` `numpaddecimal` `numpadenter`
-- `semicolon` `equals` `comma` `minus` `period` `slash` `backtick` `lbracket` `backslash` `rbracket` `quote` `intl` (US layout positions)
+- `semicolon` `equals` `comma` `minus` `period` `slash` `backtick` `lbracket` `backslash` `rbracket` `quote` `intl`: these are Windows key codes, named after the US layout. On other layouts the same name is a different key: `backtick` is the ö key on German and Hungarian ones. To find the name of a key, record it with **Exact timing** on
 - `volumemute` `volumedown` `volumeup` `medianext` `mediaprev` `mediastop` `mediaplay`
 - `mouseleft` `mouseright` `mousemiddle` `mouse4` `mouse5`
 - Any other key: its Windows virtual-key code, such as `0x5f`
@@ -147,7 +147,7 @@ Lines run in order, and interrupt the script during waits and loops, like hotkey
 
 ## Limits
 
-- F9 and F10 control rekey, so scripts and recordings can't use them.
+- F9 and F10 control rekey, so scripts and recordings can't use them. Only one rekey can have them: while a window is open, `--play` refuses to start, because F10 could not stop it.
 - Recordings store everything you type, passwords included, as plain text.
 - To control a program that runs as administrator, run rekey as administrator too.
 - Hotkeys, remaps and `held` react to real key presses only, not to ones sent by programs.
