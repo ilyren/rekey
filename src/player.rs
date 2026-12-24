@@ -485,11 +485,8 @@ impl Context for Player<'_> {
 
     fn call(&mut self, name: &str, args: Vec<Value>) -> Result<Value, String> {
         let script = self.script;
-        let function = script.functions.get(name).ok_or_else(|| format!("unknown function '{name}'"))?;
-        let (wanted, given) = (function.params.len(), args.len());
-        if wanted != given {
-            return Err(format!("'{name}' takes {wanted} value(s), but got {given}"));
-        }
+        // Calls in the script were checked when it was loaded, but input can call anything.
+        let function = script.function(name, args.len())?;
         if self.frames.len() >= MAX_CALLS {
             return Err(format!("'{name}' is called too deep. Does it call itself without end?"));
         }

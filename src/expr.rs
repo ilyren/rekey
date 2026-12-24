@@ -229,14 +229,14 @@ impl Expr {
         Ok(all)
     }
 
-    /// Adds the keys that `held` asks for.
-    pub fn held_keys(&self, keys: &mut Vec<Key>) {
+    /// Shows this expression and every one inside it to `f`.
+    pub fn visit(&self, f: &mut dyn FnMut(&Expr)) {
+        f(self);
         match self {
-            Expr::Held(key) => keys.push(*key),
-            Expr::Neg(e) | Expr::Not(e) => e.held_keys(keys),
-            Expr::Op(_, a, b) => [a, b].iter().for_each(|e| e.held_keys(keys)),
-            Expr::Call(_, args) => args.iter().for_each(|e| e.held_keys(keys)),
-            Expr::Value(_) | Expr::Var(_) => {}
+            Expr::Neg(e) | Expr::Not(e) => e.visit(f),
+            Expr::Op(_, a, b) => [a, b].iter().for_each(|e| e.visit(f)),
+            Expr::Call(_, args) => args.iter().for_each(|e| e.visit(f)),
+            Expr::Value(_) | Expr::Var(_) | Expr::Held(_) => {}
         }
     }
 

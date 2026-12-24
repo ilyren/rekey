@@ -112,6 +112,17 @@ pub struct Script {
     pub held_keys: Vec<Key>,
 }
 
+impl Script {
+    /// The function with this name, if it takes this many values.
+    pub fn function(&self, name: &str, given: usize) -> Result<&Function, String> {
+        let function = self.functions.get(name).ok_or_else(|| format!("unknown function '{name}'"))?;
+        match function.params.len() {
+            wanted if wanted != given => Err(format!("'{name}' takes {wanted} value(s), but got {given}")),
+            _ => Ok(function),
+        }
+    }
+}
+
 /// Reads a script line by line.
 #[derive(Default)]
 pub struct Parser {
@@ -121,6 +132,8 @@ pub struct Parser {
     remaps: Vec<(Key, Key)>,
     functions: HashMap<String, Function>,
     held_keys: RefCell<Vec<Key>>,
+    /// Line, function and number of values of every call.
+    calls: RefCell<Vec<(usize, String, usize)>>,
     /// Blocks we are inside of. Each keeps the commands that came before it until its `end`.
     outer: Vec<Open>,
 }
@@ -251,7 +264,11 @@ impl Parser {
     }
 
     fn watch(&self, expr: Expr) -> Expr {
-        expr.held_keys(&mut self.held_keys.borrow_mut());
+        expr.visit(&mut |e| match e {
+            Expr::Held(key) => self.held_keys.borrow_mut().push(*key),
+            Expr::Call(name, args) => self.calls.borrow_mut().push((self.line, name.clone(), args.len())),
+            _ => {}
+        });
         expr
     }
 
@@ -383,7 +400,12 @@ pub fn parse(text: &str) -> Result<Script, String> {
     for line in text.lines() {
         parser.feed(line).map_err(|e| format!("Line {}: {e}", parser.line))?;
     }
-    parser.finish()
+    let calls = parser.calls.take();
+    let script = parser.finish()?;
+    for (line, name, given) in calls {
+        script.function(&name, given).map_err(|e| format!("Line {line}: {e}"))?;
+    }
+    Ok(script)
 }
 
 #[cfg(test)]
@@ -410,6 +432,8 @@ mod tests {
             ("if held(f9)\nend", "Line 1: f9 controls rekey, so scripts can't take it over"),
             ("on ctrl+shift+x\nend\non shift+ctrl+x\nend", "Line 3: there already is a hotkey 'shift+ctrl+x'"),
             ("remap a b\nremap a c", "Line 2: 'a' is already remapped"),
+            ("on x\nswich(2, 5)\nend", "Line 2: unknown function 'swich'"),
+            ("if 0\nx = 1 + f(f())\nend\nfunction f(a)\nend", "Line 2: 'f' takes 1 value(s), but got 0"),
             ("return 1", "Line 1: 'return' only works inside a function"),
             ("function f(1)\nend", "Line 1: 'function' looks like this: function add(a, b)"),
             ("function wait(a)\nend", "Line 1: 'function' looks like this: function add(a, b)"),
