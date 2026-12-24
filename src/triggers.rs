@@ -15,7 +15,8 @@ pub enum Reaction {
 
 pub struct Triggers {
     remaps: HashMap<Key, Key>,
-    hotkeys: Vec<Vec<Key>>,
+    /// Keys, and whether other modifiers may be held.
+    hotkeys: Vec<(Vec<Key>, bool)>,
     // shortcut: goes stale if a key is released on the lock screen, fixed by tapping that key again
     held: HashSet<Key>,
     blocked: HashSet<Key>,
@@ -25,7 +26,7 @@ impl Triggers {
     pub fn new(script: &Script) -> Self {
         Triggers {
             remaps: script.remaps.iter().copied().collect(),
-            hotkeys: script.hotkeys.iter().map(|h| h.keys.clone()).collect(),
+            hotkeys: script.hotkeys.iter().map(|h| (h.keys.clone(), h.any_modifiers)).collect(),
             held: HashSet::new(),
             blocked: HashSet::new(),
         }
@@ -36,7 +37,7 @@ impl Triggers {
     }
 
     pub fn use_mouse(&self) -> bool {
-        self.remaps.keys().chain(self.hotkeys.iter().flatten()).any(|&key| key <= 6)
+        self.remaps.keys().chain(self.hotkeys.iter().flat_map(|h| &h.0)).any(|&key| key <= 6)
     }
 
     pub fn key_event(&mut self, key: Key, down: bool) -> Reaction {
@@ -60,15 +61,18 @@ impl Triggers {
         }
     }
 
-    /// Extra modifiers don't match, so `on x` leaves Ctrl+X alone.
+    /// Extra modifiers only match with a *, so `on x` leaves Ctrl+X alone. The most exact hotkey wins.
     fn find_hotkey(&self, key: Key) -> Option<usize> {
         let held: HashSet<Key> = self.held.iter().map(|k| *self.remaps.get(k).unwrap_or(k)).collect();
-        let matches = |keys: &[Key]| {
+        let matches = |(keys, any_modifiers): &(Vec<Key>, bool)| {
             keys.last() == Some(&key)
                 && keys.iter().all(|k| held.contains(k))
-                && held.iter().all(|k| !is_modifier(*k) || keys.contains(k))
+                && (*any_modifiers || held.iter().all(|k| !is_modifier(*k) || keys.contains(k)))
         };
-        (0..self.hotkeys.len()).filter(|&i| matches(&self.hotkeys[i])).max_by_key(|&i| self.hotkeys[i].len())
+        (0..self.hotkeys.len()).filter(|&i| matches(&self.hotkeys[i])).max_by_key(|&i| {
+            let (keys, any_modifiers) = &self.hotkeys[i];
+            (keys.len(), !any_modifiers)
+        })
     }
 
     /// Remapped keys that are still held, to release when the script stops.
@@ -110,6 +114,21 @@ mod tests {
         t.key_event(0xA0, true);
         assert_eq!(t.key_event(X, true), Pass);
         assert_eq!(t.key_event(X, false), Pass);
+    }
+
+    #[test]
+    fn a_star_allows_other_modifiers() {
+        let mut t = triggers("on x\nend\non *x\nend\non *ctrl+x\nend");
+        let mut press_x = |t: &mut Triggers| {
+            let reaction = t.key_event(X, true);
+            t.key_event(X, false);
+            reaction
+        };
+        assert_eq!(press_x(&mut t), Run(0));
+        t.key_event(0xA0, true);
+        assert_eq!(press_x(&mut t), Run(1));
+        t.key_event(CTRL, true);
+        assert_eq!(press_x(&mut t), Run(2));
     }
 
     #[test]

@@ -56,6 +56,7 @@ One per line. `#` starts a comment, except after `type`.
 | `function add(a, b)` ... `return a + b` ... `end` | Define a function |
 | `add(1, 2)` | Call a function. Works inside math too: `x = add(1, 2) * 3` |
 | `on ctrl+x` ... `end` | Hotkey: run the lines when the keys are pressed |
+| `on *mouse4` ... `end` | The same, also while you hold shift, ctrl, alt or win |
 | `remap capslock esc` | Make one key act as another |
 
 ### Values
@@ -80,7 +81,7 @@ function switch(first, second)
 end
 
 # Switches slots for as long as mouse4 is held, but ten times at most
-on mouse4
+on *mouse4
   repeat 10
     if not held(mouse4)
       break
@@ -97,7 +98,8 @@ end
 ### Hotkeys and remaps
 
 - A script with hotkeys or remaps keeps running until you press F10.
-- The hotkey's last key is hidden from other programs. Extra modifiers don't match: `on x` ignores Ctrl+X. The modifiers are released while the hotkey runs, and pressed again afterwards if you still hold them.
+- The hotkey's last key is hidden from other programs. Extra modifiers don't match: `on x` ignores Ctrl+X. With a `*` they do: `on *x` also runs while you sprint or crouch. The extra modifiers stay down, so `press 2` is then Shift+2 for other programs.
+- The modifiers that the hotkey names are released while the hotkey runs, and pressed again afterwards if you still hold them.
 - Hotkeys interrupt waits and loops, then the script continues where it was. Lines before the first wait or loop always run first, so set your variables there.
 - Pressing a hotkey again while it is still running does nothing.
 - `ctrl`, `shift`, `alt` and `win` mean the left key. The right ones are `rctrl`, `rshift`, `ralt` and `rwin`.

@@ -93,6 +93,8 @@ pub struct Hotkey {
     line: usize,
     /// The keys to hold, then the one that sets it off.
     pub keys: Vec<Key>,
+    /// Written with a *: runs whatever other modifiers are held.
+    pub any_modifiers: bool,
     pub body: Block,
 }
 
@@ -146,7 +148,8 @@ struct Open {
 }
 
 enum Kind {
-    On(Vec<Key>),
+    /// Keys, and whether other modifiers may be held.
+    On(Vec<Key>, bool),
     /// Name and parameters.
     Function(String, Vec<String>),
     Repeat(Option<Expr>),
@@ -199,14 +202,19 @@ impl Parser {
                 Err(format!("'{name}' can't be inside another block. Is an 'end' missing?"))
             }
             ("on", [combo]) => {
-                let keys = parse_combo(combo)?;
+                let any_modifiers = combo.starts_with('*');
+                let keys = parse_combo(combo.trim_start_matches('*'))?;
                 check_trigger(keys[keys.len() - 1])?;
                 // The order of the keys held before the last one doesn't matter.
                 let same = |a: &[Key], b: &[Key]| a.last() == b.last() && a.iter().all(|key| b.contains(key));
-                if self.hotkeys.iter().any(|h| same(&h.keys, &keys) && same(&keys, &h.keys)) {
+                if self
+                    .hotkeys
+                    .iter()
+                    .any(|h| h.any_modifiers == any_modifiers && same(&h.keys, &keys) && same(&keys, &h.keys))
+                {
                     return Err(format!("there already is a hotkey '{combo}'"));
                 }
-                self.open(Kind::On(keys))
+                self.open(Kind::On(keys, any_modifiers))
             }
             ("remap", [from, to]) => {
                 let from = parse_key(from)?;
@@ -324,8 +332,8 @@ impl Parser {
         let open = self.outer.pop().ok_or("'end' without a block to end")?;
         let body = replace(&mut self.cmds, open.before);
         let cmd = match open.kind {
-            Kind::On(keys) => {
-                self.hotkeys.push(Hotkey { line: open.line, keys, body });
+            Kind::On(keys, any_modifiers) => {
+                self.hotkeys.push(Hotkey { line: open.line, keys, any_modifiers, body });
                 return Ok(());
             }
             Kind::Function(name, params) => {
