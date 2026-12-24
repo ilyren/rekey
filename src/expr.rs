@@ -147,6 +147,10 @@ impl Tokens<'_> {
                 return Err("'in' needs a range, such as 1..10".into());
             }
             left = Expr::Op(op, Box::new(left), Box::new(right));
+            // 1 < x < 10 would compare the 0 or 1 from 1 < x with 10.
+            if level == COMPARE && self.take(ops).is_some() {
+                return Err("comparisons can't be chained. Use x in 1..10, or 'and'".into());
+            }
         }
         Ok(left)
     }
@@ -372,6 +376,8 @@ mod tests {
             ("f(1 2)", "missing ')'"),
             ("f(1,)", "expected a value, found ')'"),
             ("1 2", "can't understand '1 2'"),
+            ("1 < x < 10", "comparisons can't be chained. Use x in 1..10, or 'and'"),
+            ("1 == x in 1..5", "comparisons can't be chained. Use x in 1..10, or 'and'"),
             ("x in 5", "'in' needs a range, such as 1..10"),
             ("\"a", "missing closing \""),
             ("1 & 2", "unexpected '&'"),
