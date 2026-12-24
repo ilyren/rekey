@@ -1,6 +1,6 @@
 # rekey
 
-A macro language and input recorder for Windows. Record your keyboard and mouse, edit the result as plain text, or write scripts by hand with variables, conditions, hotkeys and remaps. Scripts are `.rekey` files.
+A macro language and input recorder for Windows. Record your keyboard and mouse, edit the result as plain text, or write scripts by hand with variables, conditions, functions, hotkeys and remaps. Scripts are `.rekey` files.
 
 ```
 # F6 switches an autoclicker on and off
@@ -30,8 +30,8 @@ To open `.rekey` files with a double click, use Windows' "Open with" and pick `r
 ### Recording options
 
 - **Mouse moves/sec** limits how many mouse moves are kept. The position of every click is always kept.
-- **Exact timing** writes every single event with its timing. Without it, recordings are cleaned up: typing becomes `type`, taps become `press`, steady mouse paths become one `move`. Turn it on for games and for drawing.
-- **Relative mouse (games)** records how far the mouse moves instead of where it is. Use it for games that lock the cursor. On the desktop, Windows' pointer acceleration makes relative moves inexact.
+- **Exact timing** writes every single event with its timing. Without it, recordings are cleaned up: typing becomes `type`, taps become `press`, steady mouse paths become one `move`, and input that repeats at a similar pace becomes a `repeat` with average waits. Text typed without long pauses plays back faster than you typed it. Turn exact timing on when every millisecond counts, and for drawing.
+- **Relative mouse (games)** records how far the mouse moves instead of where it is. Use it for games that lock the cursor. It also keeps the pace between key presses, so switching slots does not happen too fast for the game. On the desktop, Windows' pointer acceleration makes relative moves inexact.
 
 ## Commands
 
@@ -41,7 +41,7 @@ One per line. `#` starts a comment, except after `type`.
 |---|---|
 | `press ctrl+c` | Press and release a key, a mouse button or a combination |
 | `down shift` / `up shift` | Hold or release a key or mouse button |
-| `type Hello {name}!` | Type the rest of the line. `{ }` fills in a value, `{{` types a `{` |
+| `type Hello {name}!` | Type the rest of the line, about 30 ms per character. `{ }` fills in a value, `{{` types a `{` |
 | `move 500 300` | Move the mouse to a screen position in pixels |
 | `moveby 10 -5` | Move the mouse relative to where it is |
 | `move 500 300 250` | Glide there in 250 ms. Works for `moveby` too |
@@ -52,6 +52,9 @@ One per line. `#` starts a comment, except after `type`.
 | `while x < 5` ... `end` | Repeat as long as the condition holds |
 | `for i in 1..5` ... `end` | Repeat with `i` counting 1, 2, 3, 4, 5 |
 | `if x == 1` ... `else if x == 2` ... `else` ... `end` | Run only the lines that apply |
+| `break` | Leave the innermost loop |
+| `function add(a, b)` ... `return a + b` ... `end` | Define a function |
+| `add(1, 2)` | Call a function. Works inside math too: `x = add(1, 2) * 3` |
 | `on ctrl+x` ... `end` | Hotkey: run the lines when the keys are pressed |
 | `remap capslock esc` | Make one key act as another |
 
@@ -61,7 +64,35 @@ One per line. `#` starts a comment, except after `type`.
 - Math `+ - * / %`, comparisons `== != < <= > >=`, and `and`, `or`, `not`. `+` also joins text.
 - A range such as `50..100` picks a random number from it each time: `wait 50..100`, `move 500..510 300..310`.
 - `x in 1..10` checks whether a number is in a range.
+- `held(shift)` checks whether you are holding a key or mouse button. Keys that the script itself presses do not count.
 - `move` and `moveby` take several values, so math with spaces needs parentheses there: `move (x + 10) y`.
+
+`type` presses real keys, so it works in games: `type 25` presses 2, then 5. Characters without a simple key on your keyboard layout, and text typed while the script holds a modifier, are sent as plain characters, which many games ignore.
+
+### Functions
+
+```
+function switch(first, second)
+  type {first}
+  wait 50
+  type {second}
+  wait 50
+end
+
+# Switches slots for as long as mouse4 is held, but ten times at most
+on mouse4
+  repeat 10
+    if not held(mouse4)
+      break
+    end
+    switch(2, 5)
+  end
+end
+```
+
+- Functions can be defined anywhere in the script, also below the lines that use them, but not inside other blocks.
+- `return` leaves the function early and gives back a value. Without it, the result is 0.
+- Parameters belong to the function. All other variables are shared with the whole script.
 
 ### Hotkeys and remaps
 
@@ -85,7 +116,7 @@ One per line. `#` starts a comment, except after `type`.
 
 ## Control it from Python
 
-`rekey.exe script.rekey --play` plays a script right away and runs every line it receives on stdin. Any command works except `on` and `remap`. The script file is optional.
+`rekey.exe script.rekey --play` plays a script right away and runs every line it receives on stdin. Any command works except `on`, `remap`, `function` and `held`, but lines can call functions of the script. The script file is optional.
 
 ```python
 import subprocess
@@ -119,7 +150,7 @@ Lines run in order, and interrupt the script during waits and loops, like hotkey
 - F9 and F10 control rekey, so scripts and recordings can't use them.
 - Recordings store everything you type, passwords included, as plain text.
 - To control a program that runs as administrator, run rekey as administrator too.
-- Hotkeys and remaps react to real key presses only, not to ones sent by programs.
+- Hotkeys, remaps and `held` react to real key presses only, not to ones sent by programs.
 - If hotkeys stop working after locking the PC with Win+L, tap the Win key once.
 
 ## License

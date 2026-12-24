@@ -713,7 +713,7 @@ mod tests {
         let readme = include_str!("../README.md").replace("\r\n", "\n");
         let blocks: Vec<&str> = readme.split("```").skip(1).step_by(2).collect();
         let scripts: Vec<_> = blocks.iter().filter_map(|b| b.strip_prefix('\n')).map(parse).collect();
-        assert_eq!(scripts.len(), 2);
+        assert_eq!(scripts.len(), 3);
         scripts.into_iter().for_each(|s| _ = s.unwrap());
     }
 

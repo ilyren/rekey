@@ -5,6 +5,8 @@ import ctypes.wintypes
 import subprocess
 import sys
 import tempfile
+import threading
+import tkinter
 from pathlib import Path
 
 user32 = ctypes.windll.user32
@@ -33,6 +35,47 @@ check(play("move 300 200\n"), 0, (300, 200))
 check(play("move 310 210 100\n"), 0, (310, 210))
 check(play("x = 123\n", "x = 0\nwhile x == 0\nend\nmove x (x + 1)"), 0, (123, 124))
 check(play("", "for i in 1..5\nmove (i * 10) 50\nend"), 0, (50, 50))
+script = "function double(n)\nreturn n * 2\nend\nrepeat\nx = double(35)\nbreak\nend\nmove x double(x)"
+check(play("", script), 0, (70, 140))
+# `held` needs the hooks too, but must not keep the script running.
+check(play("", "x = 60\nif held(mouse4) or held(a)\nx = 0\nend\nmove x 60"), 0, (60, 60))
+
+
+def type_into_text_box(text):
+    """Returns the text that arrived and the virtual-key codes that typed it."""
+    window = tkinter.Tk()
+    window.geometry("300x100+200+200")
+    window.attributes("-topmost", True)
+    box = tkinter.Entry(window)
+    box.pack(fill="both", expand=True)
+    codes, results = [], []
+    box.bind("<KeyPress>", lambda event: codes.append(event.keycode))
+    window.update()
+    x, y = box.winfo_rootx() + 50, box.winfo_rooty() + 20
+    commands = f"move {x} {y}\npress mouseleft\nwait 500\ntype {text}\nwait 500\n"
+    thread = threading.Thread(target=lambda: results.append(play(commands)))
+    thread.start()
+
+    def poll():
+        if thread.is_alive():
+            window.after(50, poll)
+        else:
+            window.quit()
+
+    poll()
+    window.mainloop()
+    typed = box.get()
+    window.destroy()
+    check(results[0], 0)
+    return typed, codes
+
+
+# The snowman has no key, so it has to arrive as a plain character.
+typed, codes = type_into_text_box("aB 2255!\u2603")
+assert typed == "aB 2255!\u2603", (typed, codes)
+# Real keys: A, B, space, 2, 2, 5, 5, 1. Plain characters would all have code 231.
+assert [c for c in codes if c not in (16, 160, 231)] == [65, 66, 32, 50, 50, 53, 53, 49], codes
+
 # Hotkeys keep a script running, so this also checks that the hooks install. Only F10 would end it.
 try:
     play("", "on f6\nend", timeout=3)
