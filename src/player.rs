@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 pub enum Action<'a> {
     Key(Key, bool),
     Move(i32, i32),
+    MoveBy(i32, i32),
     /// Wheel delta, 120 per notch.
     Scroll(i32),
     HScroll(i32),
@@ -21,9 +22,13 @@ const MAX_CATCH_UP: Duration = Duration::from_millis(50);
 /// Shortest pass of an endless loop, so an empty one can't eat a whole CPU core.
 const MIN_PASS: Duration = Duration::from_millis(1);
 
+/// Time between the steps of a glide.
+const GLIDE_STEP_MS: f64 = 8.0;
+
 pub struct Player<'a> {
     stop: &'a AtomicBool,
     send: &'a mut dyn FnMut(Action) -> Result<(), String>,
+    cursor: fn() -> (i32, i32),
     /// When the next command is due. Waits add to this, so timing errors don't build up.
     due: Instant,
     held: Vec<Key>,
@@ -33,8 +38,12 @@ pub struct Player<'a> {
 }
 
 impl<'a> Player<'a> {
-    pub fn new(stop: &'a AtomicBool, send: &'a mut dyn FnMut(Action) -> Result<(), String>) -> Self {
-        Player { stop, send, due: Instant::now(), held: Vec::new(), vars: Vars::new(), line: 0 }
+    pub fn new(
+        stop: &'a AtomicBool,
+        send: &'a mut dyn FnMut(Action) -> Result<(), String>,
+        cursor: fn() -> (i32, i32),
+    ) -> Self {
+        Player { stop, send, cursor, due: Instant::now(), held: Vec::new(), vars: Vars::new(), line: 0 }
     }
 
     pub fn play(&mut self, script: &[(usize, Cmd)]) -> Result<(), String> {
@@ -60,10 +69,8 @@ impl<'a> Player<'a> {
                     let value = value.eval(&self.vars)?;
                     self.vars.insert(name.clone(), value);
                 }
-                Cmd::Move(x, y) => {
-                    let (x, y) = (self.num(x)?, self.num(y)?);
-                    (self.send)(Action::Move(x.round() as i32, y.round() as i32))?;
-                }
+                Cmd::Move(x, y, ms) => self.glide(x, y, ms.as_ref(), false)?,
+                Cmd::MoveBy(x, y, ms) => self.glide(x, y, ms.as_ref(), true)?,
                 Cmd::Down(key) => self.key(*key, true)?,
                 Cmd::Up(key) => self.key(*key, false)?,
                 Cmd::Scroll(notches) => {
@@ -76,10 +83,7 @@ impl<'a> Player<'a> {
                 }
                 Cmd::Type(text) => (self.send)(Action::Type(&text.eval(&self.vars)?.to_string()))?,
                 Cmd::Wait(ms) => {
-                    let ms = self.num(ms)?;
-                    if ms < 0.0 {
-                        return Err(format!("can't wait {ms} ms"));
-                    }
+                    let ms = self.ms(ms)?;
                     self.wait(ms);
                 }
                 Cmd::Repeat(None, body) => {
@@ -125,6 +129,39 @@ impl<'a> Player<'a> {
 
     fn num(&self, expr: &Expr) -> Result<f64, String> {
         expr.eval(&self.vars)?.num()
+    }
+
+    fn ms(&self, expr: &Expr) -> Result<f64, String> {
+        match self.num(expr)? {
+            ms if ms < 0.0 => Err(format!("can't wait {ms} ms")),
+            ms => Ok(ms),
+        }
+    }
+
+    fn glide(&mut self, x: &Expr, y: &Expr, ms: Option<&Expr>, relative: bool) -> Result<(), String> {
+        let (x, y) = (self.num(x)?, self.num(y)?);
+        let ms = ms.map_or(Ok(0.0), |ms| self.ms(ms))?;
+        let (x0, y0) = if relative || ms == 0.0 { (0, 0) } else { (self.cursor)() };
+        let steps = (ms / GLIDE_STEP_MS).ceil().max(1.0) as u64;
+        let mut last = (0, 0);
+        for step in 1..=steps {
+            if ms > 0.0 {
+                self.wait(ms / steps as f64);
+            }
+            if self.stopped() {
+                break;
+            }
+            let part = step as f64 / steps as f64;
+            let between = |from: i32, to: f64| (f64::from(from) + (to - f64::from(from)) * part).round() as i32;
+            let at = (between(x0, x), between(y0, y));
+            (self.send)(if relative {
+                Action::MoveBy(at.0 - last.0, at.1 - last.1)
+            } else {
+                Action::Move(at.0, at.1)
+            })?;
+            last = at;
+        }
+        Ok(())
     }
 
     fn endless_pass(&mut self, body: &[(usize, Cmd)]) -> Result<(), String> {
@@ -179,7 +216,7 @@ mod tests {
             sent.push(format!("{action:?}"));
             Ok(())
         };
-        Player::new(&AtomicBool::new(false), &mut send).play(&parse(text)?)?;
+        Player::new(&AtomicBool::new(false), &mut send, || (100, 0)).play(&parse(text)?)?;
         Ok(sent)
     }
 
@@ -207,6 +244,14 @@ mod tests {
                 "Type(\"hi  #1 {x} \")",
             ]
         );
+    }
+
+    #[test]
+    fn glides() {
+        assert_eq!(play("move 40 20 16"), ["Move(70, 10)", "Move(40, 20)"]);
+        // The rounded steps still add up to exactly 10 and -3.
+        assert_eq!(play("moveby 10 -3 24"), ["MoveBy(3, -1)", "MoveBy(4, -1)", "MoveBy(3, -1)"]);
+        assert_eq!(play("moveby 5 5"), ["MoveBy(5, 5)"]);
     }
 
     #[test]
@@ -241,7 +286,7 @@ mod tests {
             sleep(Duration::from_millis(slow));
             Ok(())
         };
-        Player::new(&AtomicBool::new(false), &mut send).play(&parse(text).unwrap()).unwrap();
+        Player::new(&AtomicBool::new(false), &mut send, || (0, 0)).play(&parse(text).unwrap()).unwrap();
         start.elapsed().as_millis()
     }
 
@@ -265,7 +310,7 @@ mod tests {
             stop.store(start.elapsed() > Duration::from_millis(100), Ordering::Relaxed);
             Ok(())
         };
-        Player::new(&stop, &mut send).play(&parse("repeat\nmove 1 1\nend").unwrap()).unwrap();
+        Player::new(&stop, &mut send, || (0, 0)).play(&parse("repeat\nmove 1 1\nend").unwrap()).unwrap();
         assert!((2..=102).contains(&passes), "{passes}");
     }
 

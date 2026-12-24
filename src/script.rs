@@ -13,7 +13,10 @@ const PRESS_MS: f64 = 20.0;
 #[derive(Debug, PartialEq)]
 pub enum Cmd {
     Set(String, Expr),
-    Move(Expr, Expr),
+    /// x, y, and the milliseconds to glide there.
+    Move(Expr, Expr, Option<Expr>),
+    /// The same, relative to where the mouse is.
+    MoveBy(Expr, Expr, Option<Expr>),
     Down(Key),
     Up(Key),
     /// Wheel notches. Positive is up.
@@ -34,7 +37,8 @@ pub enum Cmd {
 
 /// Command names, which can't be variables.
 const COMMANDS: &[&str] = &[
-    "move", "down", "up", "press", "type", "scroll", "hscroll", "wait", "repeat", "while", "for", "if", "else", "end",
+    "move", "moveby", "down", "up", "press", "type", "scroll", "hscroll", "wait", "repeat", "while", "for", "if",
+    "else", "end",
 ];
 
 #[rustfmt::skip]
@@ -120,8 +124,12 @@ impl Parser {
         let code = uncomment(rest).trim();
         let name = name.to_lowercase();
         match (name.as_str(), split_args(code).as_slice()) {
-            ("move", [x, y]) => self.push(Cmd::Move(Expr::parse(x)?, Expr::parse(y)?)),
-            ("move", _) => Err("move needs x and y. Put math in parentheses: move (x + 10) y".into()),
+            ("move" | "moveby", [x, y, ms @ ..]) if ms.len() < 2 => {
+                let (x, y) = (Expr::parse(x)?, Expr::parse(y)?);
+                let ms = ms.first().map(|ms| Expr::parse(ms)).transpose()?;
+                self.push(if name == "move" { Cmd::Move(x, y, ms) } else { Cmd::MoveBy(x, y, ms) })
+            }
+            ("move" | "moveby", _) => Err(format!("{name} needs x and y. Put math in parentheses: {name} (x + 10) y")),
             ("down", [key]) => self.push(Cmd::Down(parse_key(key)?)),
             ("up", [key]) => self.push(Cmd::Up(parse_key(key)?)),
             ("press", [combo]) => {

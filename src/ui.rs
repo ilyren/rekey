@@ -241,7 +241,7 @@ fn toggle_play(hwnd: HWND) {
     PLAYING.set(Some(thread::spawn(move || {
         // Give the window underneath time to take focus after ours minimizes.
         thread::sleep(Duration::from_millis(200));
-        let result = Player::new(&STOP, &mut input::send).play(&cmds);
+        let result = Player::new(&STOP, &mut input::send, input::cursor).play(&cmds);
         unsafe { PostMessageW(window as HWND, WM_PLAY_DONE, 0, 0) };
         result
     })));

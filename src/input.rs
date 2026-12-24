@@ -2,6 +2,7 @@
 
 use crate::player::Action;
 use crate::script::{EXT, Key};
+use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -9,6 +10,7 @@ pub fn send(action: Action) -> Result<(), String> {
     match action {
         Action::Key(key, down) => send_inputs(&[key_input(key, down)]),
         Action::Move(x, y) => send_inputs(&[move_input(x, y)]),
+        Action::MoveBy(dx, dy) => send_inputs(&[mouse(dx, dy, 0, MOUSEEVENTF_MOVE)]),
         Action::Scroll(delta) => send_inputs(&[mouse(0, 0, delta as u32, MOUSEEVENTF_WHEEL)]),
         Action::HScroll(delta) => send_inputs(&[mouse(0, 0, delta as u32, MOUSEEVENTF_HWHEEL)]),
         Action::Type(text) => {
@@ -19,6 +21,12 @@ pub fn send(action: Action) -> Result<(), String> {
             if inputs.is_empty() { Ok(()) } else { send_inputs(&inputs) }
         }
     }
+}
+
+pub fn cursor() -> (i32, i32) {
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) };
+    (point.x, point.y)
 }
 
 fn key_input(key: Key, down: bool) -> INPUT {
