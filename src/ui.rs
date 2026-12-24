@@ -46,6 +46,7 @@ const IDLE: &str = "Ready. F9 records, F10 plays, from any window.";
 static AUTO: AtomicBool = AtomicBool::new(false);
 static FAILED: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
+static HAS_STOP_KEY: AtomicBool = AtomicBool::new(false);
 
 struct Recording {
     start: Instant,
@@ -112,11 +113,13 @@ pub fn run() -> i32 {
             return 1;
         }
         ShowWindow(hwnd, if is_auto() { SW_SHOWMINNOACTIVE } else { SW_SHOWNORMAL });
-        for (id, key, name) in [(RECORD, VK_F9, "F9"), (PLAY, VK_F10, "F10")] {
-            if RegisterHotKey(hwnd, id, MOD_NOREPEAT, key.into()) == 0 {
-                let message = format!("The {name} hotkey won't work: {}", Error::last_os_error());
-                // Another open rekey window has the hotkeys. That is no reason to fail.
-                if is_auto() { print_error(&message) } else { error(hwnd, &message) }
+        // With --play there is nothing to record, and playing takes F10 itself.
+        if !is_auto() {
+            if RegisterHotKey(hwnd, RECORD, MOD_NOREPEAT, VK_F9.into()) == 0 {
+                error(hwnd, &format!("The F9 hotkey won't work: {}", Error::last_os_error()));
+            }
+            if let Err(e) = take_stop_key(hwnd) {
+                error(hwnd, &e);
             }
         }
         if let Some(path) = path {
@@ -150,6 +153,18 @@ pub fn run() -> i32 {
         let _ = thread.join();
     }
     (is_auto() && FAILED.load(Ordering::Relaxed)).into()
+}
+
+/// F10 has to be able to stop every script, so nothing plays without it.
+fn take_stop_key(hwnd: HWND) -> Result<(), String> {
+    if !HAS_STOP_KEY.load(Ordering::Relaxed) {
+        if unsafe { RegisterHotKey(hwnd, PLAY, MOD_NOREPEAT, VK_F10.into()) } == 0 {
+            let e = Error::last_os_error();
+            return Err(format!("Can't play scripts without F10 to stop them. Is another rekey open? {e}"));
+        }
+        HAS_STOP_KEY.store(true, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 fn is_auto() -> bool {
@@ -308,6 +323,9 @@ fn toggle_play(hwnd: HWND) {
         Ok(script) => script,
         Err(e) => return error(hwnd, &e),
     };
+    if let Err(e) = take_stop_key(hwnd) {
+        return error(hwnd, &e);
+    }
     let (sender, events) = channel();
     if is_auto() {
         let sender = sender.clone();

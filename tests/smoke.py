@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter
 from pathlib import Path
 
@@ -82,6 +83,20 @@ try:
     raise AssertionError("a script with a hotkey should keep running")
 except subprocess.TimeoutExpired:
     pass
+# An open window has F10, the key that stops scripts, so nothing else may play until it closes.
+check(play("move 60 60\n"), 0, (60, 60))
+window = subprocess.Popen([sys.argv[1]])
+try:
+    deadline = time.monotonic() + 10
+    while not user32.FindWindowW("rekey", None):
+        assert time.monotonic() < deadline, "the window did not open"
+        time.sleep(0.1)
+    time.sleep(1)
+    check(play("move 1 1\n"), 1, (60, 60), "without F10")
+finally:
+    window.kill()
+    window.wait()
+check(play("move 70 70\n"), 0, (70, 70))
 check(play("jump\n"), 1, error="Input line 1: can't understand 'jump'")
 check(play("", "wait 1 +"), 1, error="Line 1: expected a value")
 print("ok")
