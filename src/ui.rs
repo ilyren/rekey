@@ -1,9 +1,10 @@
 //! The window, the global hotkeys and the recording hooks.
 
 use crate::input;
-use crate::player::Player;
+use crate::player::{Action, Event, Player};
 use crate::recorder::Recorder;
-use crate::script::{self, EXT};
+use crate::script::{self, EXT, Key};
+use crate::triggers::{Reaction, Triggers};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::io::Error;
@@ -11,6 +12,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
@@ -45,11 +47,19 @@ static STOP: AtomicBool = AtomicBool::new(false);
 struct Recording {
     start: Instant,
     recorder: Recorder,
-    hooks: [HHOOK; 2],
+    hooks: Vec<HHOOK>,
+}
+
+/// The hotkeys and remaps of the script that is playing.
+struct Listening {
+    triggers: Triggers,
+    events: Sender<Event>,
+    hooks: Vec<HHOOK>,
 }
 
 thread_local! {
     static RECORDING: RefCell<Option<Recording>> = const { RefCell::new(None) };
+    static LISTENING: RefCell<Option<Listening>> = const { RefCell::new(None) };
     static PLAYING: RefCell<Option<JoinHandle<Result<(), String>>>> = const { RefCell::new(None) };
     static PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
@@ -110,6 +120,7 @@ pub fn run() {
             }
         }
     }
+    stop_listening();
     // Let the player release held keys before the process ends.
     STOP.store(true, Ordering::Relaxed);
     if let Some(thread) = PLAYING.take() {
@@ -144,6 +155,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             WM_PLAY_DONE => {
+                stop_listening();
                 let result = PLAYING.take().map(|thread| thread.join());
                 show_state(hwnd, IDLE);
                 restore(hwnd);
@@ -191,7 +203,7 @@ fn toggle_record(hwnd: HWND) {
         return;
     }
     if let Some(recording) = RECORDING.take() {
-        recording.hooks.iter().for_each(|&hook| _ = unsafe { UnhookWindowsHookEx(hook) });
+        unhook(&recording.hooks);
         // Fails harmlessly if relative recording was off.
         watch_raw_mouse(hwnd, false);
         let text = recording.recorder.finish(is_checked(hwnd, EXACT));
@@ -215,27 +227,40 @@ fn toggle_record(hwnd: HWND) {
     let Ok(fps) = get_text(control(hwnd, FPS)).parse() else {
         return error(hwnd, "Mouse moves per second must be a number.");
     };
-    unsafe {
-        let module = GetModuleHandleW(null());
-        let hooks = [
-            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), module, 0),
-            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0),
-        ];
-        if hooks.iter().any(|h| h.is_null()) {
-            let e = Error::last_os_error();
-            hooks.iter().filter(|h| !h.is_null()).for_each(|&h| _ = UnhookWindowsHookEx(h));
-            return error(hwnd, &format!("Can't record input: {e}"));
-        }
-        let relative = is_checked(hwnd, RELATIVE);
-        if relative && !watch_raw_mouse(hwnd, true) {
-            let e = Error::last_os_error();
-            hooks.iter().for_each(|&h| _ = UnhookWindowsHookEx(h));
-            return error(hwnd, &format!("Can't record relative mouse movement: {e}"));
-        }
-        RECORDING.set(Some(Recording { start: Instant::now(), recorder: Recorder::new(fps, relative), hooks }));
-        show_state(hwnd, "Recording. Press F9 to stop.");
-        ShowWindow(hwnd, SW_MINIMIZE);
+    let hooks = match hook_input(true) {
+        Ok(hooks) => hooks,
+        Err(e) => return error(hwnd, &e),
+    };
+    let relative = is_checked(hwnd, RELATIVE);
+    if relative && !watch_raw_mouse(hwnd, true) {
+        let e = Error::last_os_error();
+        unhook(&hooks);
+        return error(hwnd, &format!("Can't record relative mouse movement: {e}"));
     }
+    RECORDING.set(Some(Recording { start: Instant::now(), recorder: Recorder::new(fps, relative), hooks }));
+    show_state(hwnd, "Recording. Press F9 to stop.");
+    unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+}
+
+/// Sees all input before other programs do.
+fn hook_input(mouse: bool) -> Result<Vec<HHOOK>, String> {
+    let mut hooks = Vec::new();
+    let wanted: [(WINDOWS_HOOK_ID, HOOKPROC, bool); 2] =
+        [(WH_KEYBOARD_LL, Some(keyboard_hook), true), (WH_MOUSE_LL, Some(mouse_hook), mouse)];
+    for (kind, callback, _) in wanted.into_iter().filter(|w| w.2) {
+        let hook = unsafe { SetWindowsHookExW(kind, callback, GetModuleHandleW(null()), 0) };
+        if hook.is_null() {
+            let e = Error::last_os_error();
+            unhook(&hooks);
+            return Err(format!("Can't watch input: {e}"));
+        }
+        hooks.push(hook);
+    }
+    Ok(hooks)
+}
+
+fn unhook(hooks: &[HHOOK]) {
+    hooks.iter().for_each(|&hook| _ = unsafe { UnhookWindowsHookEx(hook) });
 }
 
 fn toggle_play(hwnd: HWND) {
@@ -246,21 +271,59 @@ fn toggle_play(hwnd: HWND) {
         STOP.store(true, Ordering::Relaxed);
         return;
     }
-    let cmds = match script::parse(&get_text(control(hwnd, TEXT))) {
-        Ok(cmds) => cmds,
+    let script = match script::parse(&get_text(control(hwnd, TEXT))) {
+        Ok(script) => script,
         Err(e) => return error(hwnd, &e),
     };
+    let (sender, events) = channel();
+    let triggers = Triggers::new(&script);
+    if !triggers.is_empty() {
+        match hook_input(triggers.use_mouse()) {
+            Ok(hooks) => LISTENING.set(Some(Listening { triggers, events: sender, hooks })),
+            Err(e) => return error(hwnd, &e),
+        }
+    }
     STOP.store(false, Ordering::Relaxed);
     unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
     let window = hwnd as usize;
     PLAYING.set(Some(thread::spawn(move || {
         // Give the window underneath time to take focus after ours minimizes.
         thread::sleep(Duration::from_millis(200));
-        let result = Player::new(&STOP, &mut input::send, input::cursor).play(&cmds);
+        let result = Player::new(&script, &events, &STOP, &mut input::send, input::cursor).play();
         unsafe { PostMessageW(window as HWND, WM_PLAY_DONE, 0, 0) };
         result
     })));
     show_state(hwnd, "Playing. Press F10 to stop.");
+}
+
+fn stop_listening() {
+    if let Some(listening) = LISTENING.take() {
+        unhook(&listening.hooks);
+        for key in listening.triggers.held_remaps() {
+            // Nothing is left to report to: the script has already ended.
+            let _ = input::send(Action::Key(key, false));
+        }
+    }
+}
+
+/// Runs hotkeys and remaps. Returns whether to hide the key from other programs.
+fn trigger(key: Key, down: bool) -> bool {
+    let reaction = LISTENING.with_borrow_mut(|l| {
+        let l = l.as_mut()?;
+        Some((l.triggers.key_event(key, down), l.events.clone()))
+    });
+    // A failed send means the script has ended, and these hooks are about to go too.
+    match reaction {
+        None | Some((Reaction::Pass, _)) => return false,
+        Some((Reaction::Block, _)) => {}
+        Some((Reaction::Run(i), events)) => _ = events.send(Event::Hotkey(i)),
+        Some((Reaction::Send(to), events)) => {
+            if let Err(e) = input::send(Action::Key(to, down)) {
+                _ = events.send(Event::Error(e));
+            }
+        }
+    }
+    true
 }
 
 /// Starts or stops WM_INPUT messages with the movement the mouse itself reports.
@@ -351,6 +414,10 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     let typed = if down { typed_char(r, info) } else { None };
                     r.key(t, key, down, typed);
                 });
+                // Ignore keys that scripts send, or they could set each other off forever.
+                if info.flags & LLKHF_INJECTED == 0 && trigger(key, down) {
+                    return 1;
+                }
             }
         }
         CallNextHookEx(null_mut(), code, wparam, lparam)
@@ -364,16 +431,25 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             let POINT { x, y } = info.pt;
             let data = (info.mouseData >> 16) as u16;
             let xbutton = data.wrapping_add(VK_XBUTTON1 - 1);
+            let button = match wparam as u32 {
+                WM_LBUTTONDOWN => Some((VK_LBUTTON, true)),
+                WM_LBUTTONUP => Some((VK_LBUTTON, false)),
+                WM_RBUTTONDOWN => Some((VK_RBUTTON, true)),
+                WM_RBUTTONUP => Some((VK_RBUTTON, false)),
+                WM_MBUTTONDOWN => Some((VK_MBUTTON, true)),
+                WM_MBUTTONUP => Some((VK_MBUTTON, false)),
+                WM_XBUTTONDOWN => Some((xbutton, true)),
+                WM_XBUTTONUP => Some((xbutton, false)),
+                _ => None,
+            };
+            if let Some((key, down)) = button {
+                with_recorder(|r, t| r.mouse_button(t, x, y, key, down));
+                if info.flags & LLMHF_INJECTED == 0 && trigger(key, down) {
+                    return 1;
+                }
+            }
             with_recorder(|r, t| match wparam as u32 {
                 WM_MOUSEMOVE => r.mouse_move(t, x, y),
-                WM_LBUTTONDOWN => r.mouse_button(t, x, y, VK_LBUTTON, true),
-                WM_LBUTTONUP => r.mouse_button(t, x, y, VK_LBUTTON, false),
-                WM_RBUTTONDOWN => r.mouse_button(t, x, y, VK_RBUTTON, true),
-                WM_RBUTTONUP => r.mouse_button(t, x, y, VK_RBUTTON, false),
-                WM_MBUTTONDOWN => r.mouse_button(t, x, y, VK_MBUTTON, true),
-                WM_MBUTTONUP => r.mouse_button(t, x, y, VK_MBUTTON, false),
-                WM_XBUTTONDOWN => r.mouse_button(t, x, y, xbutton, true),
-                WM_XBUTTONUP => r.mouse_button(t, x, y, xbutton, false),
                 WM_MOUSEWHEEL => r.scroll(t, x, y, data as i16, false),
                 WM_MOUSEHWHEEL => r.scroll(t, x, y, data as i16, true),
                 _ => {}

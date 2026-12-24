@@ -1,6 +1,6 @@
 //! Turns recorded input into script text.
 
-use crate::script::{Key, key_name};
+use crate::script::{Key, is_modifier, key_name};
 use std::collections::HashSet;
 
 /// Keys and clicks held longer than this are written as down and up.
@@ -370,10 +370,6 @@ impl Recorder {
         }
         end
     }
-}
-
-fn is_modifier(key: Key) -> bool {
-    matches!(key & 0xFF, 0xA0..=0xA5 | 0x5B | 0x5C)
 }
 
 #[cfg(test)]

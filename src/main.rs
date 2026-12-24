@@ -6,6 +6,7 @@ mod input;
 mod player;
 mod recorder;
 mod script;
+mod triggers;
 #[cfg(windows)]
 mod ui;
 

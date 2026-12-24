@@ -1,8 +1,10 @@
 //! Runs a parsed script. Knows nothing about Windows, so it can be tested anywhere.
 
 use crate::expr::{Expr, Value, Vars};
-use crate::script::{Cmd, Key};
+use crate::script::{Cmd, Key, Script, is_modifier};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -17,6 +19,20 @@ pub enum Action<'a> {
     Type(&'a str),
 }
 
+/// Things that happen while a script runs.
+pub enum Event {
+    /// Run the hotkey with this index.
+    Hotkey(usize),
+    Error(String),
+}
+
+/// How long `press` holds a key. Games that poll input miss zero-length presses.
+const PRESS_MS: f64 = 20.0;
+/// How often waits look for events and for the stop key.
+const POLL: Duration = Duration::from_millis(10);
+/// An unassigned key. Pressed before Alt or Win goes up, it keeps menus from opening.
+const MASK_KEY: Key = 0xE8;
+
 /// Lateness up to this is made up for by shortening the next waits.
 const MAX_CATCH_UP: Duration = Duration::from_millis(50);
 /// Shortest pass of an endless loop, so an empty one can't eat a whole CPU core.
@@ -26,6 +42,10 @@ const MIN_PASS: Duration = Duration::from_millis(1);
 const GLIDE_STEP_MS: f64 = 8.0;
 
 pub struct Player<'a> {
+    script: &'a Script,
+    events: &'a Receiver<Event>,
+    /// Hotkeys that are running. Pressing one again does nothing until it is done.
+    running: HashSet<usize>,
     stop: &'a AtomicBool,
     send: &'a mut dyn FnMut(Action) -> Result<(), String>,
     cursor: fn() -> (i32, i32),
@@ -38,20 +58,88 @@ pub struct Player<'a> {
 }
 
 impl<'a> Player<'a> {
+    /// Keeps running after the main part for as long as `events` has a sender.
     pub fn new(
+        script: &'a Script,
+        events: &'a Receiver<Event>,
         stop: &'a AtomicBool,
         send: &'a mut dyn FnMut(Action) -> Result<(), String>,
         cursor: fn() -> (i32, i32),
     ) -> Self {
-        Player { stop, send, cursor, due: Instant::now(), held: Vec::new(), vars: Vars::new(), line: 0 }
+        Player {
+            script,
+            events,
+            running: HashSet::new(),
+            stop,
+            send,
+            cursor,
+            due: Instant::now(),
+            held: Vec::new(),
+            vars: Vars::new(),
+            line: 0,
+        }
     }
 
-    pub fn play(&mut self, script: &[(usize, Cmd)]) -> Result<(), String> {
-        let result = self.run(script).map_err(|e| format!("Line {}: {e}", self.line));
+    pub fn play(&mut self) -> Result<(), String> {
+        let result =
+            self.run(&self.script.main).and_then(|_| self.listen()).map_err(|e| format!("Line {}: {e}", self.line));
         // Never leave keys stuck down, even if the script was stopped halfway.
         let held = std::mem::take(&mut self.held);
         let released = held.iter().rev().try_for_each(|&key| (self.send)(Action::Key(key, false)));
         result.and(released)
+    }
+
+    fn listen(&mut self) -> Result<(), String> {
+        while !self.stopped() {
+            match self.events.recv_timeout(Duration::from_millis(100)) {
+                Ok(event) => self.handle(event)?,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Called in waits and between loop passes, so hotkeys can interrupt those and nothing else.
+    fn handle_events(&mut self) -> Result<(), String> {
+        while let Ok(event) = self.events.try_recv() {
+            self.handle(event)?;
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, event: Event) -> Result<(), String> {
+        match event {
+            Event::Error(e) => Err(e),
+            Event::Hotkey(i) if self.running.insert(i) => {
+                let script = self.script;
+                let hotkey = &script.hotkeys[i];
+                self.release_modifiers(&hotkey.keys)?;
+                self.interrupt(&hotkey.body)?;
+                self.running.remove(&i);
+                Ok(())
+            }
+            Event::Hotkey(_) => Ok(()),
+        }
+    }
+
+    /// The user still holds the hotkey's modifiers, which would change what the script types.
+    fn release_modifiers(&mut self, keys: &[Key]) -> Result<(), String> {
+        let modifiers: Vec<Key> = keys[..keys.len() - 1].iter().copied().filter(|&k| is_modifier(k)).collect();
+        if !modifiers.is_empty() {
+            (self.send)(Action::Key(MASK_KEY, true))?;
+            (self.send)(Action::Key(MASK_KEY, false))?;
+        }
+        modifiers.into_iter().try_for_each(|key| (self.send)(Action::Key(key, false)))
+    }
+
+    fn interrupt(&mut self, block: &[(usize, Cmd)]) -> Result<(), String> {
+        let line = self.line;
+        self.due = Instant::now();
+        self.run(block)?;
+        self.due = Instant::now();
+        self.line = line;
+        Ok(())
     }
 
     fn stopped(&self) -> bool {
@@ -73,6 +161,12 @@ impl<'a> Player<'a> {
                 Cmd::MoveBy(x, y, ms) => self.glide(x, y, ms.as_ref(), true)?,
                 Cmd::Down(key) => self.key(*key, true)?,
                 Cmd::Up(key) => self.key(*key, false)?,
+                Cmd::Press(keys) => {
+                    keys.iter().try_for_each(|&key| self.key(key, true))?;
+                    // No events here: a hotkey must not type while these keys are down.
+                    self.sleep(PRESS_MS, false)?;
+                    keys.iter().rev().try_for_each(|&key| self.key(key, false))?;
+                }
                 Cmd::Scroll(notches) => {
                     let delta = self.num(notches)? * 120.0;
                     (self.send)(Action::Scroll(delta.round() as i32))?;
@@ -84,7 +178,7 @@ impl<'a> Player<'a> {
                 Cmd::Type(text) => (self.send)(Action::Type(&text.eval(&self.vars)?.to_string()))?,
                 Cmd::Wait(ms) => {
                     let ms = self.ms(ms)?;
-                    self.wait(ms);
+                    self.wait(ms)?;
                 }
                 Cmd::Repeat(None, body) => {
                     while !self.stopped() {
@@ -101,7 +195,7 @@ impl<'a> Player<'a> {
                     let (mut i, last) = range.range(&self.vars)?;
                     while i <= last && !self.stopped() {
                         self.vars.insert(name.clone(), Value::Num(i));
-                        self.run(body)?;
+                        self.pass(body)?;
                         i += 1.0;
                     }
                 }
@@ -119,7 +213,7 @@ impl<'a> Player<'a> {
                         if self.stopped() {
                             break;
                         }
-                        self.run(body)?;
+                        self.pass(body)?;
                     }
                 }
             }
@@ -146,7 +240,7 @@ impl<'a> Player<'a> {
         let mut last = (0, 0);
         for step in 1..=steps {
             if ms > 0.0 {
-                self.wait(ms / steps as f64);
+                self.wait(ms / steps as f64)?;
             }
             if self.stopped() {
                 break;
@@ -164,9 +258,14 @@ impl<'a> Player<'a> {
         Ok(())
     }
 
+    fn pass(&mut self, body: &[(usize, Cmd)]) -> Result<(), String> {
+        self.handle_events()?;
+        self.run(body)
+    }
+
     fn endless_pass(&mut self, body: &[(usize, Cmd)]) -> Result<(), String> {
         let start = Instant::now();
-        self.run(body)?;
+        self.pass(body)?;
         if start.elapsed() < MIN_PASS {
             sleep(MIN_PASS);
             self.due = Instant::now();
@@ -183,20 +282,30 @@ impl<'a> Player<'a> {
         Ok(())
     }
 
-    fn wait(&mut self, ms: f64) {
+    fn wait(&mut self, ms: f64) -> Result<(), String> {
+        self.sleep(ms, true)
+    }
+
+    fn sleep(&mut self, ms: f64, interruptible: bool) -> Result<(), String> {
         let now = Instant::now();
         if now > self.due + MAX_CATCH_UP {
             self.due = now;
         }
         // Longer than 49 days is as good as forever, and can't overflow.
         self.due += Duration::from_secs_f64(ms.min(u32::MAX.into()) / 1000.0);
+        let due = self.due;
         while !self.stopped() {
-            let left = self.due.saturating_duration_since(Instant::now());
+            if interruptible {
+                self.handle_events()?;
+            }
+            let left = due.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
             }
-            sleep(left.min(Duration::from_millis(50)));
+            sleep(left.min(POLL));
         }
+        self.due = due;
+        Ok(())
     }
 }
 
@@ -204,6 +313,11 @@ impl<'a> Player<'a> {
 mod tests {
     use super::*;
     use crate::script::parse;
+    use std::sync::mpsc::channel;
+
+    fn no_events() -> Receiver<Event> {
+        channel().1
+    }
 
     /// Runs a script and lists what it sent.
     fn play(text: &str) -> Vec<String> {
@@ -211,12 +325,20 @@ mod tests {
     }
 
     fn try_play(text: &str) -> Result<Vec<String>, String> {
+        play_with(text, vec![])
+    }
+
+    /// The events all arrive before the script starts.
+    fn play_with(text: &str, events: Vec<Event>) -> Result<Vec<String>, String> {
+        let (sender, receiver) = channel();
+        events.into_iter().for_each(|e| sender.send(e).unwrap());
+        drop(sender);
         let mut sent = Vec::new();
         let mut send = |action: Action| {
             sent.push(format!("{action:?}"));
             Ok(())
         };
-        Player::new(&AtomicBool::new(false), &mut send, || (100, 0)).play(&parse(text)?)?;
+        Player::new(&parse(text)?, &receiver, &AtomicBool::new(false), &mut send, || (100, 0)).play()?;
         Ok(sent)
     }
 
@@ -274,6 +396,24 @@ mod tests {
     }
 
     #[test]
+    fn hotkeys_run_during_waits_and_change_variables() {
+        let text = "on f6\nx = 5\ntype hotkey\nend\nx = 1\ntype {x}\nwait 1\ntype {x}";
+        assert_eq!(
+            play_with(text, vec![Event::Hotkey(0)]).unwrap(),
+            ["Type(\"1\")", "Type(\"hotkey\")", "Type(\"5\")"]
+        );
+    }
+
+    #[test]
+    fn a_hotkey_does_not_interrupt_itself_and_releases_its_modifiers() {
+        let text = "on ctrl+x\ntype a\nwait 1\ntype b\nend";
+        assert_eq!(
+            play_with(text, vec![Event::Hotkey(0), Event::Hotkey(0)]).unwrap(),
+            ["Key(232, true)", "Key(232, false)", "Key(162, false)", "Type(\"a\")", "Type(\"b\")"]
+        );
+    }
+
+    #[test]
     fn errors_while_running_name_the_line() {
         assert_eq!(try_play("x = 1\ntype {y}"), Err("Line 2: unknown variable 'y'".into()));
         assert_eq!(try_play("repeat 1\nwait 0 - 5\nend"), Err("Line 2: can't wait -5 ms".into()));
@@ -286,7 +426,8 @@ mod tests {
             sleep(Duration::from_millis(slow));
             Ok(())
         };
-        Player::new(&AtomicBool::new(false), &mut send, || (0, 0)).play(&parse(text).unwrap()).unwrap();
+        let script = parse(text).unwrap();
+        Player::new(&script, &no_events(), &AtomicBool::new(false), &mut send, || (0, 0)).play().unwrap();
         start.elapsed().as_millis()
     }
 
@@ -310,7 +451,8 @@ mod tests {
             stop.store(start.elapsed() > Duration::from_millis(100), Ordering::Relaxed);
             Ok(())
         };
-        Player::new(&stop, &mut send, || (0, 0)).play(&parse("repeat\nmove 1 1\nend").unwrap()).unwrap();
+        let script = parse("repeat\nmove 1 1\nend").unwrap();
+        Player::new(&script, &no_events(), &stop, &mut send, || (0, 0)).play().unwrap();
         assert!((2..=102).contains(&passes), "{passes}");
     }
 

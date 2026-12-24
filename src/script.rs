@@ -7,9 +7,6 @@ use std::mem::{replace, take};
 pub type Key = u16;
 pub const EXT: Key = 0x100;
 
-/// How long `press` holds a key. Games that poll input miss zero-length presses.
-const PRESS_MS: f64 = 20.0;
-
 #[derive(Debug, PartialEq)]
 pub enum Cmd {
     Set(String, Expr),
@@ -19,6 +16,7 @@ pub enum Cmd {
     MoveBy(Expr, Expr, Option<Expr>),
     Down(Key),
     Up(Key),
+    Press(Vec<Key>),
     /// Wheel notches. Positive is up.
     Scroll(Expr),
     /// Wheel notches sideways. Positive is right.
@@ -38,7 +36,7 @@ pub enum Cmd {
 /// Command names, which can't be variables.
 const COMMANDS: &[&str] = &[
     "move", "moveby", "down", "up", "press", "type", "scroll", "hscroll", "wait", "repeat", "while", "for", "if",
-    "else", "end",
+    "else", "end", "on", "remap",
 ];
 
 #[rustfmt::skip]
@@ -58,6 +56,10 @@ const NAMES: &[(Key, &str)] = &[
     (0x1AD, "volumemute"), (0x1AE, "volumedown"), (0x1AF, "volumeup"),
     (0x1B0, "medianext"), (0x1B1, "mediaprev"), (0x1B2, "mediastop"), (0x1B3, "mediaplay"),
 ];
+
+pub fn is_modifier(key: Key) -> bool {
+    matches!(key & 0xFF, 0xA0..=0xA5 | 0x5B | 0x5C)
+}
 
 pub fn key_name(key: Key) -> String {
     match key {
@@ -79,11 +81,28 @@ fn parse_key(name: &str) -> Result<Key, String> {
 /// Commands in order, each with the line it came from.
 pub type Block = Vec<(usize, Cmd)>;
 
+pub struct Hotkey {
+    /// The keys to hold, then the one that sets it off.
+    pub keys: Vec<Key>,
+    pub body: Block,
+}
+
+#[derive(Default)]
+pub struct Script {
+    /// Runs once, at the start.
+    pub main: Block,
+    pub hotkeys: Vec<Hotkey>,
+    /// From, to.
+    pub remaps: Vec<(Key, Key)>,
+}
+
 /// Reads a script line by line.
 #[derive(Default)]
 pub struct Parser {
     pub line: usize,
     cmds: Block,
+    hotkeys: Vec<Hotkey>,
+    remaps: Vec<(Key, Key)>,
     /// Blocks we are inside of. Each keeps the commands that came before it until its `end`.
     outer: Vec<Open>,
 }
@@ -95,6 +114,7 @@ struct Open {
 }
 
 enum Kind {
+    On(Vec<Key>),
     Repeat(Option<Expr>),
     While(Expr),
     For(String, Expr),
@@ -132,11 +152,20 @@ impl Parser {
             ("move" | "moveby", _) => Err(format!("{name} needs x and y. Put math in parentheses: {name} (x + 10) y")),
             ("down", [key]) => self.push(Cmd::Down(parse_key(key)?)),
             ("up", [key]) => self.push(Cmd::Up(parse_key(key)?)),
-            ("press", [combo]) => {
-                let keys = combo.split('+').map(parse_key).collect::<Result<Vec<_>, _>>()?;
-                keys.iter().try_for_each(|&k| self.push(Cmd::Down(k)))?;
-                self.push(Cmd::Wait(Expr::Value(Value::Num(PRESS_MS))))?;
-                keys.iter().rev().try_for_each(|&k| self.push(Cmd::Up(k)))
+            ("press", [combo]) => self.push(Cmd::Press(parse_combo(combo)?)),
+            ("on" | "remap", _) if !self.outer.is_empty() => {
+                Err(format!("'{name}' can't be inside another block. Is an 'end' missing?"))
+            }
+            ("on", [combo]) => {
+                let keys = parse_combo(combo)?;
+                check_trigger(keys[keys.len() - 1])?;
+                self.open(Kind::On(keys))
+            }
+            ("remap", [from, to]) => {
+                let from = parse_key(from)?;
+                check_trigger(from)?;
+                self.remaps.push((from, parse_key(to)?));
+                Ok(())
             }
             ("type", _) => self.push(Cmd::Type(Expr::parse_template(rest)?)),
             ("scroll", _) => self.push(Cmd::Scroll(Expr::parse(code)?)),
@@ -186,6 +215,10 @@ impl Parser {
         let open = self.outer.pop().ok_or("'end' without a block to end")?;
         let body = replace(&mut self.cmds, open.before);
         let cmd = match open.kind {
+            Kind::On(keys) => {
+                self.hotkeys.push(Hotkey { keys, body });
+                return Ok(());
+            }
             Kind::Repeat(count) => Cmd::Repeat(count, body),
             Kind::While(condition) => Cmd::While(condition, body),
             Kind::For(name, range) => Cmd::For(name, range, body),
@@ -196,6 +229,17 @@ impl Parser {
         };
         self.cmds.push((open.line, cmd));
         Ok(())
+    }
+}
+
+fn parse_combo(s: &str) -> Result<Vec<Key>, String> {
+    s.split('+').map(parse_key).collect()
+}
+
+fn check_trigger(key: Key) -> Result<(), String> {
+    match key_name(key).as_str() {
+        name @ ("f9" | "f10") => Err(format!("{name} controls rekey, so scripts can't take it over")),
+        _ => Ok(()),
     }
 }
 
@@ -224,14 +268,14 @@ fn split_args(s: &str) -> Vec<&str> {
     split.filter(|arg| !arg.is_empty()).collect()
 }
 
-pub fn parse(text: &str) -> Result<Block, String> {
+pub fn parse(text: &str) -> Result<Script, String> {
     let mut parser = Parser::default();
     for line in text.lines() {
         parser.feed(line).map_err(|e| format!("Line {}: {e}", parser.line))?;
     }
     match parser.outer.pop() {
         Some(open) => Err(format!("Line {}: this block has no 'end'", open.line)),
-        None => Ok(parser.cmds),
+        None => Ok(Script { main: parser.cmds, hotkeys: parser.hotkeys, remaps: parser.remaps }),
     }
 }
 
@@ -259,9 +303,11 @@ mod tests {
             ("if 1\nelse\nelse\nend", "Line 3: 'else' without 'if'"),
             ("for i in 5\nend", "Line 1: 'for' needs a range: for i in 1..10"),
             ("if 1\nrepeat\nend", "Line 1: this block has no 'end'"),
+            ("on ctrl+f10\nend", "Line 1: f10 controls rekey, so scripts can't take it over"),
+            ("on x\non y\nend", "Line 2: 'on' can't be inside another block. Is an 'end' missing?"),
             ("\nrepeat 2\nwait 1", "Line 2: this block has no 'end'"),
         ] {
-            assert_eq!(parse(text), Err(error.to_string()));
+            assert_eq!(parse(text).err().as_deref(), Some(error));
         }
     }
 }
