@@ -1,42 +1,75 @@
 # rekey
 
-Records keyboard and mouse input on Windows and plays it back. Recordings are plain text `.rekey` files you can edit or write by hand.
+A macro language and input recorder for Windows. Record your keyboard and mouse, edit the result as plain text, or write scripts by hand with variables, conditions, hotkeys and remaps. Scripts are `.rekey` files.
+
+```
+# F6 switches an autoclicker on and off
+clicking = false
+
+on f6
+  clicking = not clicking
+end
+
+repeat
+  if clicking
+    press mouseleft
+    wait 80..120
+  end
+end
+```
 
 ## Use
 
 1. Download `rekey.exe` from the latest run under [Actions](../../actions) (artifact `rekey`), or build it with `cargo build --release`.
 2. Press **F9** to start recording and **F9** again to stop. The script appears in the window.
-3. Press **F10** to play it, and **F10** again to stop early.
+3. Press **F10** to play it, and **F10** again to stop.
 4. Edit the script right in the window. **Save** and **Open** work with `.rekey` files.
 
 To open `.rekey` files with a double click, use Windows' "Open with" and pick `rekey.exe`.
 
-"Mouse moves/sec" limits how many mouse moves get recorded. The position of every click is always kept, whatever the limit.
+### Recording options
 
-## Script format
+- **Mouse moves/sec** limits how many mouse moves are kept. The position of every click is always kept.
+- **Exact timing** writes every single event with its timing. Without it, recordings are cleaned up: typing becomes `type`, taps become `press`, steady mouse paths become one `move`. Turn it on for games and for drawing.
+- **Relative mouse (games)** records how far the mouse moves instead of where it is. Use it for games that lock the cursor. On the desktop, Windows' pointer acceleration makes relative moves inexact.
 
-One command per line. `#` starts a comment, except after `type`.
+## Commands
+
+One per line. `#` starts a comment, except after `type`.
 
 | Command | What it does |
 |---|---|
 | `press ctrl+c` | Press and release a key, a mouse button or a combination |
 | `down shift` / `up shift` | Hold or release a key or mouse button |
-| `type Hello!` | Type the rest of the line as text |
+| `type Hello {name}!` | Type the rest of the line. `{ }` fills in a value, `{{` types a `{` |
 | `move 500 300` | Move the mouse to a screen position in pixels |
-| `scroll -1` | Turn the wheel, negative is down |
+| `moveby 10 -5` | Move the mouse relative to where it is |
+| `move 500 300 250` | Glide there in 250 ms. Works for `moveby` too |
+| `scroll -1` / `hscroll 1` | Turn the wheel. Negative is down or left |
 | `wait 250` | Wait, in milliseconds |
+| `x = 5` | Set a variable |
 | `repeat 5` ... `end` | Repeat the lines between. Without a number, repeat until stopped |
+| `while x < 5` ... `end` | Repeat as long as the condition holds |
+| `for i in 1..5` ... `end` | Repeat with `i` counting 1, 2, 3, 4, 5 |
+| `if x == 1` ... `else if x == 2` ... `else` ... `end` | Run only the lines that apply |
+| `on ctrl+x` ... `end` | Hotkey: run the lines when the keys are pressed |
+| `remap capslock esc` | Make one key act as another |
 
-```
-# click, type something, then press Enter, three times
-repeat 3
-  move 500 300
-  press mouseleft
-  type hello
-  press enter
-  wait 1000
-end
-```
+### Values
+
+- Numbers `5`, `0.5`, text `"hello"`, `true` and `false` (the same as 1 and 0).
+- Math `+ - * / %`, comparisons `== != < <= > >=`, and `and`, `or`, `not`. `+` also joins text.
+- A range such as `50..100` picks a random number from it each time: `wait 50..100`, `move 500..510 300..310`.
+- `x in 1..10` checks whether a number is in a range.
+- `move` and `moveby` take several values, so math with spaces needs parentheses there: `move (x + 10) y`.
+
+### Hotkeys and remaps
+
+- A script with hotkeys or remaps keeps running until you press F10.
+- The hotkey's last key is hidden from other programs. Extra modifiers don't match: `on x` ignores Ctrl+X.
+- Hotkeys interrupt waits and loops, then the script continues where it was. Lines before the first wait or loop always run first, so set your variables there.
+- Pressing a hotkey again while it is still running does nothing.
+- `ctrl`, `shift`, `alt` and `win` mean the left key. The right ones are `rctrl`, `rshift`, `ralt` and `rwin`.
 
 ### Key names
 
@@ -50,9 +83,45 @@ end
 - `mouseleft` `mouseright` `mousemiddle` `mouse4` `mouse5`
 - Any other key: its Windows virtual-key code, such as `0x5f`
 
+## Control it from Python
+
+`rekey.exe script.rekey --play` plays a script right away and runs every line it receives on stdin. Any command works except `on` and `remap`. The script file is optional.
+
+```python
+import subprocess
+
+rekey = subprocess.Popen(["rekey.exe", "bot.rekey", "--play"], stdin=subprocess.PIPE, encoding="utf-8")
+
+def send(line):
+    rekey.stdin.write(line + "\n")
+    rekey.stdin.flush()
+
+send("target = 500")         # set a variable the script uses
+send("press ctrl+s")         # or run a command directly
+
+rekey.stdin.close()          # no more input: rekey quits once the script is done
+rekey.wait()
+```
+
+With this `bot.rekey`, the script waits until Python sends a `target`, then moves the mouse there:
+
+```
+target = 0
+while target == 0
+end
+move target 300
+```
+
+Lines run in order, and interrupt the script during waits and loops, like hotkeys do. If a line is wrong, everything stops, the reason goes to stderr and the exit code is 1. A script with hotkeys or remaps keeps running after the input ends.
+
 ## Limits
 
-- F9 and F10 control rekey, so they are never recorded.
+- F9 and F10 control rekey, so scripts and recordings can't use them.
 - Recordings store everything you type, passwords included, as plain text.
 - To control a program that runs as administrator, run rekey as administrator too.
-- Games that lock the cursor for camera control only report relative movement, which is not recorded.
+- Hotkeys and remaps react to real key presses only, not to ones sent by programs.
+- If hotkeys stop working after locking the PC with Win+L, tap the Win key once.
+
+## License
+
+[MIT](LICENSE)

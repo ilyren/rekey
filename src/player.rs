@@ -491,6 +491,15 @@ mod tests {
     }
 
     #[test]
+    fn readme_scripts_are_valid() {
+        let readme = include_str!("../README.md").replace("\r\n", "\n");
+        let blocks: Vec<&str> = readme.split("```").skip(1).step_by(2).collect();
+        let scripts: Vec<_> = blocks.iter().filter_map(|b| b.strip_prefix('\n')).map(parse).collect();
+        assert_eq!(scripts.len(), 2);
+        scripts.into_iter().for_each(|s| _ = s.unwrap());
+    }
+
+    #[test]
     fn errors_while_running_name_the_line() {
         assert_eq!(try_play("x = 1\ntype {y}"), Err("Line 2: unknown variable 'y'".into()));
         assert_eq!(try_play("repeat 1\nwait 0 - 5\nend"), Err("Line 2: can't wait -5 ms".into()));
