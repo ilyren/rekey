@@ -15,6 +15,11 @@ pub enum Action<'a> {
     Type(&'a str),
 }
 
+/// Lateness up to this is made up for by shortening the next waits.
+const MAX_CATCH_UP: Duration = Duration::from_millis(50);
+/// Shortest pass of an endless loop, so an empty one can't eat a whole CPU core.
+const MIN_PASS: Duration = Duration::from_millis(1);
+
 pub struct Player<'a> {
     stop: &'a AtomicBool,
     send: &'a mut dyn FnMut(Action) -> Result<(), String>,
@@ -56,7 +61,12 @@ impl<'a> Player<'a> {
                 Cmd::Repeat(count, body) => {
                     let mut done = 0;
                     while count.is_none_or(|n| done < n) && !self.stopped() {
+                        let start = Instant::now();
                         self.run(body)?;
+                        if count.is_none() && start.elapsed() < MIN_PASS {
+                            sleep(MIN_PASS);
+                            self.due = Instant::now();
+                        }
                         done = done.saturating_add(1);
                     }
                 }
@@ -75,6 +85,10 @@ impl<'a> Player<'a> {
     }
 
     fn wait(&mut self, ms: u32) {
+        let now = Instant::now();
+        if now > self.due + MAX_CATCH_UP {
+            self.due = now;
+        }
         self.due += Duration::from_millis(ms.into());
         while !self.stopped() {
             let left = self.due.saturating_duration_since(Instant::now());
@@ -108,6 +122,41 @@ mod tests {
             play("down shift\ndown a\nup a"),
             ["Key(160, true)", "Key(65, true)", "Key(65, false)", "Key(160, false)"]
         );
+    }
+
+    /// Runs a script whose every action takes `slow` ms, and returns the total time.
+    fn time(text: &str, slow: u64) -> u128 {
+        let start = Instant::now();
+        let mut send = |_: Action| {
+            sleep(Duration::from_millis(slow));
+            Ok(())
+        };
+        Player::new(&AtomicBool::new(false), &mut send).play(&parse(text).unwrap()).unwrap();
+        start.elapsed().as_millis()
+    }
+
+    #[test]
+    fn a_late_command_shortens_the_next_wait() {
+        // 5 x 40 plus the last action. Without catching up it would be 5 x 60.
+        let ms = time("repeat 5\nwait 40\nmove 1 1\nend", 20);
+        assert!((220..280).contains(&ms), "{ms}");
+    }
+
+    #[test]
+    fn a_long_stall_does_not_swallow_the_next_wait() {
+        assert!(time("move 1 1\nwait 30", 100) >= 130);
+    }
+
+    #[test]
+    fn endless_loops_take_at_least_1ms_per_pass() {
+        let (stop, start, mut passes) = (AtomicBool::new(false), Instant::now(), 0);
+        let mut send = |_: Action| {
+            passes += 1;
+            stop.store(start.elapsed() > Duration::from_millis(100), Ordering::Relaxed);
+            Ok(())
+        };
+        Player::new(&stop, &mut send).play(&parse("repeat\nmove 1 1\nend").unwrap()).unwrap();
+        assert!((2..=102).contains(&passes), "{passes}");
     }
 
     #[test]
