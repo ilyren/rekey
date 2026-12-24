@@ -23,6 +23,8 @@
 - **Help** opens this page in the browser.
 - **Sounds** plays a high tone when recording or playing starts and a low one when it ends. Two low tones mean that nothing happened: F9 while a script plays, F10 while recording, or F10 without a script.
 
+The window follows the light or dark app mode of Windows.
+
 Ctrl+O, Ctrl+S, Ctrl+Shift+S and F1 do the same as Open, Save, Save as and Help.
 
 F9 and F10 work from any window. rekey minimizes while it records or plays, and the taskbar shows which. After a recording it comes back. After playing it comes back only if you started the script from its window, or if a line has an error, which is then selected. When a script ends or is stopped, all keys it still held are released.

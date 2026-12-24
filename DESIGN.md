@@ -37,13 +37,24 @@ Describes the window as built in `src/ui.rs`. All sizes are in pixels at 96 DPI 
 
 ## Overview
 
-One small utility window made of standard Win32 controls with the Windows visual styles (Common Controls 6, `app.manifest`). No custom drawing, brand colors or animation. The app icon (`app.ico`), a keycap with a red record dot, is the only artwork. The script editor takes all the space that is left. The look follows Windows, not a theme of its own.
+One small utility window made of standard Win32 controls with the Windows visual styles (Common Controls 6, `app.manifest`). No brand colors or animation, and no custom drawing except checkboxes in dark mode. The app icon (`app.ico`), a keycap with a red record dot, is the only artwork. The script editor takes all the space that is left. The look follows Windows, not a theme of its own.
 
 This is the current state, not a lasting choice. A redesign may replace it as a whole. Until then, the rules below apply.
 
 ## Colors
 
-No color values are defined. The window background is the system color `COLOR_BTNFACE`; everything else is drawn by the controls. There is no dark mode support.
+**Light and contrast themes:** no color values are defined. The window background is the system color `COLOR_BTNFACE`; everything else is drawn by the controls.
+
+**Dark:** used when the app mode of Windows is dark and no contrast theme is on. It follows changes while the window is open (`update_theme`).
+
+| Role | Color |
+|---|---|
+| Window | `#202020` |
+| Editor and number field | `#2B2B2B` |
+| Text | `#F0F0F0` |
+| Disabled checkbox label | `#909090` |
+
+Buttons, scroll bars and tooltips use Windows' own dark styles, whose names are undocumented. If they are missing, those parts stay light but readable. Checkboxes are drawn in `draw_dark_checkbox`, because the native ones always write black labels. Message boxes and file dialogs are drawn by Windows and may stay light.
 
 ## Typography
 
@@ -106,7 +117,7 @@ The window comes back to the front when recording ends. After playing it does so
 
 ### Do:
 
-- Use standard controls and system colors, so contrast themes and visual styles keep working.
+- Use standard controls and system colors, so contrast themes and visual styles keep working. Fixed colors are for dark mode only. New checkboxes have to be added to the `WM_NOTIFY` arm in `window_proc`.
 - Put new controls in all four places: an id between `RECORD` and `STATUS` (`set_fonts` loops over that range), `create_controls`, `layout`, and `show_state` if it has to be disabled while busy.
 - Scale every size by DPI, and check that the row still fits at the minimum width.
 - Write labels in sentence case, and status lines that name the next key to press.
