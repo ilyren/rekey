@@ -1,6 +1,6 @@
 //! Runs a parsed script. Knows nothing about Windows, so it can be tested anywhere.
 
-use crate::expr::{Context, Expr, Value, Vars};
+use crate::expr::{Context, Expr, Value, Vars, call_built_in};
 use crate::keys::{Key, SHIFT, is_modifier};
 use crate::script::{Block, Cmd, Parser, Script, parse_press};
 use std::collections::{HashSet, VecDeque};
@@ -387,7 +387,11 @@ impl<'a> Player<'a> {
     }
 
     fn ms(&mut self, expr: &Expr) -> Result<f64, String> {
+        let mut gaussian = false;
+        expr.visit(&mut |e| gaussian |= matches!(e, Expr::Call(name, _) if name == "gaussian"));
         match self.num(expr)? {
+            // Now and then it lands far below its mean, which must not stop the script.
+            ms if ms < 0.0 && gaussian => Ok(0.0),
             ms if ms < 0.0 => Err(format!("can't wait {ms} ms")),
             ms => Ok(ms),
         }
@@ -517,7 +521,9 @@ impl Context for Player<'_> {
     fn call(&mut self, name: &str, args: Vec<Value>) -> Result<Value, String> {
         let script = self.script;
         // Calls in the script were checked when it was loaded, but input can call anything.
-        let function = script.function(name, args.len())?;
+        let Some(function) = script.function(name, args.len())? else {
+            return Ok(Value::Num(call_built_in(name, args[0].num()?, args[1].num()?)));
+        };
         if self.frames.len() >= MAX_CALLS {
             return Err(format!("'{name}' is called too deep. Does it call itself without end?"));
         }
@@ -745,12 +751,25 @@ mod tests {
             ("timing 10 0\ntype(20 (10 + 10)) 222", 120),
             ("x = 70\npress(x) ctrl+c", 70),
             ("press(60) {2}", 60),
+            ("press(60, 15) a", 75),
+            ("press(60 15) {2}", 75),
+            ("press(random(7, 7), gaussian(25, 0)) a", 32),
         ] {
             assert_eq!(time(text, 0), ms, "{text}");
         }
         assert_eq!(try_play("type(-1) 2"), Err("Line 1: can't wait -1 ms".into()));
         // With a space before it, it is just text.
         assert_eq!(play("timing 0 0\ntype (1 2) a"), ["Type(\"(1 2) a\")"]);
+    }
+
+    #[test]
+    fn times_can_be_random() {
+        for _ in 0..200 {
+            assert!((25..=35).contains(&time("press(random(10, 5), random(20, 25)) a", 0)));
+        }
+        // Half of these are below 0, which counts as 0.
+        assert!(try_play("repeat 200\npress(gaussian(0, 5), gaussian(0, 5)) a\nend").is_ok());
+        assert_eq!(play("move random(1, 2) 0\nfunction random(a, b)\nreturn 7\nend"), ["Move(7, 0)"]);
     }
 
     #[test]

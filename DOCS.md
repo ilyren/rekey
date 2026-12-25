@@ -77,7 +77,7 @@ Mouse buttons are keys too: `press mouseleft` clicks. See [Key names](#key-names
 
 `press key` presses a key and releases it. `+` combines keys. They go down from left to right, and up the other way around.
 
-`press(hold) key` holds it for that many milliseconds. Without it, the hold comes from [`timing`](#timing), which is 20 ms at first.
+`press(hold) key` holds it for that many milliseconds. Without it, the hold comes from [`timing`](#timing), which is 20 ms at first. `press(hold gap) key` also waits after releasing it, like a `wait gap` on the next line.
 
 `{ }` puts a value into the key name.
 
@@ -85,12 +85,14 @@ Mouse buttons are keys too: `press mouseleft` clicks. See [Key names](#key-names
 press enter
 press ctrl+shift+esc
 press(500) w
+press(random(5, 10), 10) e
+press(random(10, 15), gaussian(25, 10)) e
 slot = 3
 press {slot}
 press ctrl+{slot}
 ```
 
-There is no pause after `press`. If a game misses the second of two presses, put a `wait` between them. Hotkeys can't run while `press` holds a key. For long holds, use `down`, `wait` and `up`.
+Without a gap, there is no pause after `press`. If a game misses the second of two presses, add one. Hotkeys can't run while `press` holds a key. For long holds, use `down`, `wait` and `up`.
 
 ### down, up
 
@@ -150,7 +152,7 @@ type(30 30) hello  # only this line is different
 press(100) e       # and this one
 ```
 
-The gap only counts for `type`. If a game misses keys, use higher values: a game that runs at 60 frames per second needs a hold of about 17 ms or more. All times can be ranges, such as `type(15..30 10..40) hello`. That picks one random hold and one random gap for the whole line.
+The gap only counts for `type`. `press` waits only for a gap of its own. If a game misses keys, use higher values: a game that runs at 60 frames per second needs a hold of about 17 ms or more. All times can be [random](#values-and-variables), such as `type(15..30 gaussian(25, 10)) hello`. That picks one hold and one gap for the whole line. `timing` picks them once, when it runs.
 
 ## Mouse
 
@@ -200,6 +202,8 @@ Small delays don't add up: if something takes up to 50 ms longer, the next long 
 | Text | `"hello"` |
 | True and false | `true` `false`, the same as 1 and 0 |
 | Random number in a range | `1..6`, a new one each time it is used. With whole numbers at both ends, the result is whole too |
+| The same, as a function | `random(1, 6)` |
+| Random number around a mean | `gaussian(25, 10)`: mean 25, standard deviation 10. About two thirds are from 15 to 35, and nearly all from 5 to 45. Rarely whole |
 
 | Operators | Meaning |
 |---|---|
@@ -211,6 +215,8 @@ Small delays don't add up: if something takes up to 50 ms longer, the next long 
 | `and` `or` `not` | Combine conditions |
 | `held(key)` | Whether you hold a key, see [held](#held) |
 | `( )` | Work this out first |
+
+`gaussian` can go below 0. Written directly as a time, as in `wait gaussian(25, 10)`, that counts as 0. From a variable, a time below 0 is an error.
 
 `1 < x < 10` is an error. Write `x in 1..10`, or `x > 1 and x < 10`.
 

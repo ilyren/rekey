@@ -294,12 +294,7 @@ impl Expr {
             // A range used as a value picks a random number from it.
             Expr::Op("..", ..) => {
                 let (low, high) = self.range(context)?;
-                let whole = low.fract() == 0.0 && high.fract() == 0.0;
-                return Ok(Value::Num(if whole {
-                    low + (random() * (high - low + 1.0)).floor()
-                } else {
-                    low + random() * (high - low)
-                }));
+                return Ok(Value::Num(random_in(low, high)));
             }
             Expr::Op(..) => {}
         }
@@ -355,6 +350,25 @@ fn truth(b: bool) -> Value {
 /// From 0 up to but not including 1. The standard library has no random numbers, but its hasher is randomly seeded.
 fn random() -> f64 {
     (RandomState::new().hash_one(0) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+fn random_in(low: f64, high: f64) -> f64 {
+    if low.fract() == 0.0 && high.fract() == 0.0 {
+        low + (random() * (high - low + 1.0)).floor()
+    } else {
+        low + random() * (high - low)
+    }
+}
+
+/// Functions that every script has, unless it defines its own with the same name. Both take two numbers.
+pub const BUILT_IN: [&str; 2] = ["random", "gaussian"];
+
+pub fn call_built_in(name: &str, a: f64, b: f64) -> f64 {
+    match name {
+        "random" => random_in(a.min(b), a.max(b)),
+        // Box-Muller. 1 - random() is never 0, which has no logarithm.
+        _ => a + b * (-2.0 * (1.0 - random()).ln()).sqrt() * (std::f64::consts::TAU * random()).cos(),
+    }
 }
 
 #[cfg(test)]
@@ -456,6 +470,17 @@ mod tests {
             assert!(picks.iter().all(|n| (low..=high).contains(n)), "{range}: {picks:?}");
             assert!(picks.iter().any(|n| n.fract() != 0.0 && *n != low), "{range}: {picks:?}");
         }
+    }
+
+    #[test]
+    fn gaussian_has_the_mean_and_deviation_it_is_given() {
+        let picks: Vec<f64> = (0..20_000).map(|_| call_built_in("gaussian", 25.0, 10.0)).collect();
+        let mean = picks.iter().sum::<f64>() / 20_000.0;
+        let deviation = (picks.iter().map(|n| (n - mean).powi(2)).sum::<f64>() / 20_000.0).sqrt();
+        assert!((mean - 25.0).abs() < 0.6 && (deviation - 10.0).abs() < 0.6, "{mean} {deviation}");
+        // About 68% are within one deviation. Evenly spread numbers would have 58%.
+        let near = picks.iter().filter(|n| (*n - 25.0).abs() < 10.0).count();
+        assert!((13_000..14_300).contains(&near), "{near}");
     }
 
     #[test]

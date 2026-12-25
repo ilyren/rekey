@@ -1,6 +1,6 @@
 //! The .rekey text format.
 
-use crate::expr::{Expr, Value, is_name};
+use crate::expr::{BUILT_IN, Expr, Value, is_name};
 use crate::keys::{Key, check_send, check_trigger, key_name, parse_combo, parse_key};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -82,11 +82,12 @@ pub struct Script {
 }
 
 impl Script {
-    /// The function with this name, if it takes this many values.
-    pub fn function(&self, name: &str, given: usize) -> Result<&Function, String> {
-        let function = self.functions.get(name).ok_or_else(|| format!("unknown function '{name}'"))?;
-        match function.params.len() {
-            wanted if wanted != given => Err(format!("'{name}' takes {wanted} value(s), but got {given}")),
+    /// The function with this name, if it takes this many values. `None` if it is built in.
+    pub fn function(&self, name: &str, given: usize) -> Result<Option<&Function>, String> {
+        let function = self.functions.get(name);
+        match function.map(|f| f.params.len()).or(BUILT_IN.contains(&name).then_some(2)) {
+            None => Err(format!("unknown function '{name}'")),
+            Some(wanted) if wanted != given => Err(format!("'{name}' takes {wanted} value(s), but got {given}")),
             _ => Ok(function),
         }
     }
@@ -165,13 +166,17 @@ impl Parser {
             ("move" | "moveby", _) => Err(format!("{name} needs x and y. Put math in parentheses: {name} (x + 10) y")),
             ("down", [key]) => self.push(Cmd::Down(parse_sent_key(key)?)),
             ("up", [key]) => self.push(Cmd::Up(parse_sent_key(key)?)),
-            ("type" | "press", _) if timing.next().is_some() || name == "press" && gap.is_some() => {
-                Err("write type(hold gap) or press(hold), in milliseconds: type(10 5) hello".into())
+            ("type" | "press", _) if timing.next().is_some() => {
+                Err("write type(hold gap) or press(hold gap), in milliseconds: type(10 5) hello".into())
             }
-            ("press", _) if code.contains('{') => {
-                self.push(Cmd::PressNamed(self.watch(Expr::parse_template(code)?), hold))
+            ("press", args) if args.len() == 1 || code.contains('{') => {
+                self.push(if code.contains('{') {
+                    Cmd::PressNamed(self.watch(Expr::parse_template(code)?), hold)
+                } else {
+                    Cmd::Press(parse_press(args[0])?, hold)
+                })?;
+                gap.map_or(Ok(()), |gap| self.push(Cmd::Wait(gap)))
             }
-            ("press", [combo]) => self.push(Cmd::Press(parse_press(combo)?, hold)),
             ("on" | "remap" | "function", _) if !self.outer.is_empty() => {
                 Err(format!("'{name}' can't be inside another block. Is an 'end' missing?"))
             }
@@ -512,8 +517,9 @@ mod tests {
             ("remap a b\non a\nend", "Line 2: this hotkey never runs, because 'a' is remapped"),
             ("on ctrl+a\nend\nremap ctrl b", "Line 1: this hotkey never runs, because 'ctrl' is remapped"),
             ("timing 5", "Line 1: timing needs a hold and a gap in milliseconds: timing 20 20"),
-            ("press(1 2) a", "Line 1: write type(hold gap) or press(hold), in milliseconds: type(10 5) hello"),
-            ("type(1 2 3) a", "Line 1: write type(hold gap) or press(hold), in milliseconds: type(10 5) hello"),
+            ("press(1 2 3) a", "Line 1: write type(hold gap) or press(hold gap), in milliseconds: type(10 5) hello"),
+            ("press(random(5), 10) a", "Line 1: 'random' takes 2 value(s), but got 1"),
+            ("type(1 2 3) a", "Line 1: write type(hold gap) or press(hold gap), in milliseconds: type(10 5) hello"),
             ("type(1 a", "Line 1: missing ')'"),
             ("return 1", "Line 1: 'return' only works inside a function"),
             ("function f(1)\nend", "Line 1: 'function' looks like this: function add(a, b)"),
