@@ -1,5 +1,6 @@
 """Drives the real exe on a real Windows desktop. Usage: python tests/smoke.py path/to/rekey.exe"""
 
+import contextlib
 import ctypes
 import ctypes.wintypes
 import shutil
@@ -18,6 +19,7 @@ user32.FindWindowW.restype = user32.GetDlgItem.restype = HWND
 user32.GetDlgItem.argtypes = [HWND, ctypes.c_int]
 user32.GetWindowTextW.argtypes = [HWND, ctypes.c_wchar_p, ctypes.c_int]
 user32.SendMessageW.argtypes = [HWND, ctypes.c_uint, ctypes.c_size_t, ctypes.c_wchar_p]
+user32.PostMessageW.argtypes = [HWND, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
 
 F9, F10, LEFT_SHIFT = 0x78, 0x79, 0xA0
 
@@ -137,21 +139,66 @@ except subprocess.TimeoutExpired:
     pass
 
 
-def record_and_play_back(hwnd):
-    """Records real input through the hooks, checks the script in the window, then plays it."""
+@contextlib.contextmanager
+def open_window(*args):
+    window = subprocess.Popen([sys.argv[1], *map(str, args)])
+    try:
+        wait_for(lambda: user32.FindWindowW("rekey", None), "the window did not open")
+        yield window, user32.FindWindowW("rekey", None)
+    finally:
+        window.kill()
+        window.wait()
+
+
+def wait_for_title(hwnd, title):
     buffer = ctypes.create_unicode_buffer(1000)
 
-    def wait_for_title(title):
-        def matches():
-            user32.GetWindowTextW(hwnd, buffer, len(buffer))
-            return buffer.value == title
+    def matches():
+        user32.GetWindowTextW(hwnd, buffer, len(buffer))
+        return buffer.value == title
 
-        wait_for(matches, f"the title is not {title!r}")
+    wait_for(matches, f"the title is not {title!r}")
 
+
+def editor(hwnd):
+    TEXT = 20
+    return user32.GetDlgItem(hwnd, TEXT)
+
+
+def script_in(hwnd):
+    WM_GETTEXT = 0x0D
+    buffer = ctypes.create_unicode_buffer(1000)
+    user32.SendMessageW(editor(hwnd), WM_GETTEXT, len(buffer), buffer)
+    return buffer.value
+
+
+CANCEL, YES, NO = 2, 6, 7
+
+
+def answer(button):
+    """Presses a button of the open question. Only questions have a Yes, so an error box doesn't count."""
+    WM_COMMAND = 0x111
+
+    def question():
+        dialog = user32.FindWindowW("#32770", "rekey")
+        return dialog if user32.GetDlgItem(dialog, YES) else None
+
+    wait_for(question, "there was no question")
+    user32.PostMessageW(question(), WM_COMMAND, button, 0)
+    wait_for(lambda: not question(), "the question did not close")
+
+
+def close(hwnd):
+    WM_CLOSE = 0x10
+    user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+
+
+def record_and_play_back(hwnd):
+    """Records real input through the hooks, checks the script in the window, then plays it."""
     user32.SetCursorPos(400, 300)
     time.sleep(0.2)
     tap(F9)
-    wait_for_title("Recording - rekey")
+    wait_for_title(hwnd, "Recording - rekey")
     WHEEL = 0x800
     user32.mouse_event(WHEEL, 0, 0, 120, 0)
     time.sleep(0.2)
@@ -159,10 +206,8 @@ def record_and_play_back(hwnd):
     tap(ord("B"))
     tap(F9)
     # The star shows that the recording is in the window, unsaved.
-    wait_for_title("*Untitled - rekey")
-    TEXT, WM_GETTEXT = 20, 0x0D
-    user32.SendMessageW(user32.GetDlgItem(hwnd, TEXT), WM_GETTEXT, len(buffer), buffer)
-    script = buffer.value
+    wait_for_title(hwnd, "*Untitled - rekey")
+    script = script_in(hwnd)
     # How long the waits are depends on how busy the computer is.
     lines = [line for line in script.splitlines() if not line.startswith("wait ")]
     assert lines == ["move 400 300", "scroll 1", "type ab"], script
@@ -170,22 +215,58 @@ def record_and_play_back(hwnd):
     user32.SetCursorPos(80, 80)
     tap(F10)
     wait_for(lambda: cursor() == (400, 300), "the recording did not play")
-    wait_for_title("*Untitled - rekey")
+    wait_for_title(hwnd, "*Untitled - rekey")
 
 
 # An open window has F10, the key that stops scripts, so nothing else may play until it closes.
 check(play("move 60 60\n"), 0, (60, 60))
-window = subprocess.Popen([sys.argv[1]])
-try:
-    wait_for(lambda: user32.FindWindowW("rekey", None), "the window did not open")
-    hwnd = user32.FindWindowW("rekey", None)
+with open_window() as (window, hwnd):
     time.sleep(1)
     check(play("move 1 1\n"), 1, (60, 60), "without F10")
     check(play("move 65 65\n", options=["--stop-key", "f8"]), 0, (65, 65))
     record_and_play_back(hwnd)
-finally:
-    window.kill()
-    window.wait()
+
+    # Closing asks about the unsaved recording. Cancel keeps it, No throws it away.
+    script = script_in(hwnd)
+    close(hwnd)
+    answer(CANCEL)
+    wait_for_title(hwnd, "*Untitled - rekey")
+    assert script_in(hwnd) == script
+    close(hwnd)
+    answer(NO)
+    assert window.wait(10) == 0
+
+
+@contextlib.contextmanager
+def open_edited_script():
+    path = Path(tempfile.mkdtemp()) / "test.rekey"
+    path.write_text("wait 1", encoding="utf-8")
+    with open_window(path) as (window, hwnd):
+        wait_for_title(hwnd, "test.rekey - rekey")
+        WM_CHAR = 0x102
+        user32.SendMessageW(editor(hwnd), WM_CHAR, ord("#"), None)
+        wait_for_title(hwnd, "*test.rekey - rekey")
+        yield window, hwnd, path
+
+
+# Yes saves the changes before the window closes.
+with open_edited_script() as (window, hwnd, path):
+    close(hwnd)
+    answer(YES)
+    assert window.wait(10) == 0
+    assert path.read_bytes() == b"#wait 1"
+
+# A recording replaces the script, so it asks too. The recording itself must not end up in the file.
+with open_edited_script() as (window, hwnd, path):
+    tap(F9)
+    wait_for_title(hwnd, "Recording - *test.rekey - rekey")
+    tap(ord("A"))
+    tap(F9)
+    answer(YES)
+    wait_for_title(hwnd, "*Untitled - rekey")
+    assert "type a" in script_in(hwnd), script_in(hwnd)
+    assert path.read_bytes() == b"#wait 1"
+
 check(play("move 70 70\n"), 0, (70, 70))
 check(play("", options=["--stop-key", "q"]), 1, error="--stop-key needs a function key")
 utf16 = Path(tempfile.mkdtemp()) / "utf16.rekey"
